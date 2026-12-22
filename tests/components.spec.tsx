@@ -132,8 +132,6 @@ describe('McpSection', () => {
     expect(screen.getByText('beta')).toBeDefined()
     expect(screen.getByText('http://127.0.0.1:9/mcp')).toBeDefined()
     expect(screen.getByText(en.disabled)).toBeDefined()
-    // 页面只覆盖 profile 层：就绪态下必须说明 mcp.json / 旧 servers 层不在这里列出。
-    expect(screen.getByText(en.scopeHint)).toBeDefined()
   })
 
   it('在行上显示连接状态、工具数量与失败原因', () => {
@@ -180,16 +178,12 @@ describe('McpSection', () => {
     expect(screen.getByText(en.loadFailed)).toBeDefined()
     expect(screen.queryByText(en.empty)).toBeNull()
     expect(screen.queryByText(en.addServer)).toBeNull()
-    // 页面根本不存在于该部署时，不能给出"本页只管 profile 层"的说明。
-    expect(screen.queryByText(en.scopeHint)).toBeNull()
   })
 
   it('可写部署在没有服务时显示空态且不出现编辑器', () => {
     renderSection({ ...READY, rows: [] })
     expect(screen.getByText(en.empty)).toBeDefined()
     expect(screen.getByText(en.addServer)).toBeDefined()
-    // 只有 mcp.json 服务的部署显示的就是这个空态，说明必须仍然在场。
-    expect(screen.getByText(en.scopeHint)).toBeDefined()
     expect(screen.queryByLabelText(en.name)).toBeNull()
   })
 
@@ -202,7 +196,9 @@ describe('McpSection', () => {
     }
     const removes = screen.getAllByText(en.removeServer)
     expect(removes[0]).toHaveProperty('disabled', false)
+    expect(removes[0].getAttribute('title')).toBeNull()
     expect(removes[2]).toHaveProperty('disabled', true)
+    expect(removes[2].getAttribute('title')).toBe(en.actionsUnavailable)
   })
 
   it('只读部署下锁住所有编辑入口', () => {
@@ -211,6 +207,22 @@ describe('McpSection', () => {
     expect(screen.queryByText(en.addServer)).toBeNull()
     expect(screen.getAllByText(en.editServer)[0]).toHaveProperty('disabled', true)
     expect(screen.getAllByText(en.removeServer)[0]).toHaveProperty('disabled', true)
+    expect(screen.getAllByText(en.removeServer)[0].getAttribute('title')).toBe(en.readOnly)
+  })
+
+  it('测试或删除进行中时禁用该行删除并说明原因', () => {
+    renderSection({ ...READY, actions: { alpha: { phase: 'testing' } } })
+    const removes = screen.getAllByText(en.removeServer)
+    expect(removes[0]).toHaveProperty('disabled', true)
+    expect(removes[0].getAttribute('title')).toBe(en.deleteBlockedBusy)
+    expect(removes[1]).toHaveProperty('disabled', false)
+  })
+
+  it('保存进行中时确认删除按钮禁用并提示', () => {
+    renderSection({ ...READY, saving: true })
+    fireEvent.click(screen.getAllByText(en.removeServer)[0])
+    expect(screen.getByText(en.removeConfirm)).toHaveProperty('disabled', true)
+    expect(screen.getByText(en.removeConfirm).getAttribute('title')).toBe(en.saving)
   })
 
   it('报出 Host 未接受的写入', () => {

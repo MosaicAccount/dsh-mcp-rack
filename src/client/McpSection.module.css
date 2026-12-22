@@ -106,6 +106,16 @@
   margin-left: auto;
 }
 
+.removeBlocked {
+  display: inline-flex;
+  cursor: not-allowed;
+}
+
+.removeButton:disabled,
+.dangerButton:disabled {
+  cursor: not-allowed;
+}
+
 .rowTarget {
   font-family: var(--ds-font-family-code);
   font-size: 12px;

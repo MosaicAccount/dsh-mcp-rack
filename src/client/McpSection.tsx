@@ -84,6 +84,23 @@ function RowActions(props: {
   const busy = action?.phase === 'testing' || action?.phase === 'deleting'
   // 自己的条目走设置表单，不需要动作令牌；测试与只读行走 Host 路由，令牌缺席时禁用。
   const deleteDisabled = busy || (row.editable ? !writable : !actionsAvailable)
+  const deleteBlocked = deleteDisabled
+    ? busy
+      ? t('deleteBlockedBusy')
+      : row.editable ? t('readOnly') : t('actionsUnavailable')
+    : undefined
+  const removeButton = (
+    <Button
+      variant="outline"
+      size="sm"
+      className={css.removeButton}
+      disabled={deleteDisabled}
+      title={deleteBlocked}
+      onClick={onConfirm}
+    >
+      {action?.phase === 'deleting' ? t('deleting') : t('removeServer')}
+    </Button>
+  )
   return (
     <span className={css.rowActions}>
       {row.editable ? (
@@ -94,9 +111,9 @@ function RowActions(props: {
       <Button variant="outline" size="sm" disabled={busy || !actionsAvailable} onClick={onTest}>
         {action?.phase === 'testing' ? t('testing') : t('testServer')}
       </Button>
-      <Button variant="outline" size="sm" disabled={deleteDisabled} onClick={onConfirm}>
-        {action?.phase === 'deleting' ? t('deleting') : t('removeServer')}
-      </Button>
+      {deleteDisabled
+        ? <span className={css.removeBlocked} title={deleteBlocked}>{removeButton}</span>
+        : removeButton}
     </span>
   )
 }
@@ -225,8 +242,6 @@ export function McpSection(props: McpSectionProps): ReactNode {
     <section className={css.section} aria-label={t('title')}>
       <h2 className={css.title}>{t('title')}</h2>
       <p className={css.intro}>{t('intro')}</p>
-      {state.status === 'ready' ? <p className={css.hint}>{t('scopeHint')}</p> : null}
-
       {state.status === 'unavailable' ? <p className={css.notice} role="alert">{t('loadFailed')}</p> : null}
       {state.status === 'ready' && !state.writable
         ? <p className={css.notice}>{t('readOnly')}</p>
@@ -283,6 +298,11 @@ export function McpSection(props: McpSectionProps): ReactNode {
                           size="sm"
                           className={css.dangerButton}
                           disabled={state.saving || state.actions[row.name]?.phase === 'deleting'}
+                          title={
+                            state.saving ? t('saving')
+                              : state.actions[row.name]?.phase === 'deleting' ? t('deleting')
+                                : undefined
+                          }
                           onClick={() => { void removeRow(row) }}
                         >
                           {state.actions[row.name]?.phase === 'deleting' ? t('deleting') : t('removeConfirm')}
