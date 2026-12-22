@@ -19,8 +19,9 @@ import {
 import type { McpKey } from './locales.ts'
 import css from './McpSection.module.css'
 
-/** 只读行右上角的来源标签；可写层不显示。 */
-const SOURCE_LABEL: Record<Exclude<McpServerSource, 'own'>, McpKey> = {
+/** 每一行服务名称旁的来源标签。 */
+const SOURCE_LABEL: Record<McpServerSource, McpKey> = {
+  own: 'sourceOwn',
   deployment: 'sourceDeployment',
   file: 'sourceFile',
   legacy: 'sourceLegacy',
@@ -249,9 +250,7 @@ export function McpSection(props: McpSectionProps): ReactNode {
                       <span className={css.rowTag}>
                         {row.transport === 'stdio' ? t('transportStdio') : t('transportStreamableHttp')}
                       </span>
-                      {row.source === 'own' ? null : (
-                        <span className={css.rowTag}>{t(SOURCE_LABEL[row.source])}</span>
-                      )}
+                      <span className={css.rowTag}>{t(SOURCE_LABEL[row.source])}</span>
                       {row.enabled ? null : <span className={css.rowTag}>{t('disabled')}</span>}
                     </span>
                     <RowActions

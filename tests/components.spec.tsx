@@ -419,6 +419,22 @@ describe('McpSection', () => {
     expect(screen.getAllByText(en.removeServer)).toHaveLength(3)
   })
 
+  it('给每种来源都标出来源，包括本插件保存的服务', () => {
+    const template = READY.rows[2]!
+    renderSection({
+      ...READY,
+      rows: [
+        ...READY.rows,
+        { ...template, name: 'from-file', source: 'file' },
+        { ...template, name: 'from-legacy', source: 'legacy' },
+      ],
+    })
+    expect(screen.getAllByText(en.sourceOwn)).toHaveLength(2)
+    expect(screen.getByText(en.sourceDeployment)).toBeDefined()
+    expect(screen.getByText(en.sourceFile)).toBeDefined()
+    expect(screen.getByText(en.sourceLegacy)).toBeDefined()
+  })
+
   it('测试按钮调用 controller.test，并显示探测结果', async () => {
     const { test, servers } = renderSection(READY)
     fireEvent.click(screen.getAllByText(en.testServer)[0]!)
