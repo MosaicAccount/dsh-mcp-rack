@@ -11,7 +11,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Config, readServers } from '../src/index.ts'
 import type { McpServerDefinition } from '../src/types.ts'
 import {
+  connectionViewOf,
   definitionFromBridgeConfig,
+  emptyConnections,
   mergeServers,
   partitionServers,
   readConfigFile,
@@ -286,5 +288,70 @@ describe('resolveConfigPath', () => {
   it('默认落在 harness home 下的 mcp.json', () => {
     expect(resolveConfigPath(undefined).endsWith('mcp.json')).toBe(true)
     expect(resolveConfigPath('')).toContain('.dsh')
+  })
+})
+
+describe('connectionViewOf', () => {
+  it('把 bridge 的连接状态收窄成设置页面认识的形状', () => {
+    expect(connectionViewOf({ state: 'connecting', attempt: 2 })).toEqual({ state: 'connecting', attempt: 2 })
+    expect(connectionViewOf({ state: 'connected', toolCount: 3, connectedAt: 1700000000000 }))
+      .toEqual({ state: 'connected', toolCount: 3, connectedAt: 1700000000000 })
+    expect(connectionViewOf({
+      state: 'reconnecting',
+      attempt: 4,
+      maxAttempts: 10,
+      nextRetryAtMs: 1700000001000,
+      lastError: 'ECONNREFUSED',
+    })).toEqual({
+      state: 'reconnecting',
+      attempt: 4,
+      maxAttempts: 10,
+      nextRetryAtMs: 1700000001000,
+      lastError: 'ECONNREFUSED',
+    })
+    expect(connectionViewOf({ state: 'waiting-credentials', lastError: 'missing token' }))
+      .toEqual({ state: 'waiting-credentials', lastError: 'missing token' })
+    expect(connectionViewOf({ state: 'failed', reason: 'gave-up', lastError: 'boom' }))
+      .toEqual({ state: 'failed', reason: 'gave-up', lastError: 'boom' })
+    // bridge 用 closed 表示实例已停止；页面沿用 stopped。
+    expect(connectionViewOf({ state: 'closed', result: { closeConfirmed: true } }))
+      .toEqual({ state: 'stopped' })
+  })
+
+  it('丢掉读不懂的状态、字段与错误的类型', () => {
+    expect(connectionViewOf(undefined)).toBeUndefined()
+    expect(connectionViewOf('connected')).toBeUndefined()
+    expect(connectionViewOf({ state: 'teleporting' })).toBeUndefined()
+    expect(connectionViewOf({ state: 'connected', toolCount: 'many', connectedAt: -1 }))
+      .toEqual({ state: 'connected' })
+    expect(connectionViewOf({ state: 'reconnecting', attempt: 1.5, maxAttempts: -2 }))
+      .toEqual({ state: 'reconnecting' })
+  })
+
+  it('错误文本按展示上限截断', () => {
+    const view = connectionViewOf({ state: 'failed', lastError: 'x'.repeat(400) })
+    expect(view?.lastError?.length).toBe(301)
+    expect(view?.lastError?.endsWith('…')).toBe(true)
+  })
+
+  it('空投影是空映射', () => {
+    expect(emptyConnections()).toEqual({})
+  })
+
+  it('连接状态投影通过 Config schema 校验', () => {
+    const value = Config({
+      connections: {
+        connected: { state: 'connected', toolCount: 2, connectedAt: 1700000000000 },
+        failed: { state: 'failed', reason: 'gave-up' },
+        stopped: { state: 'stopped' },
+      },
+    })
+    // `connections` 是 volatile 字段：解析结果里是就地更新的引用。
+    const ref = value.connections as unknown as { get(): Record<string, unknown> }
+    expect(ref.get()).toEqual({
+      connected: { state: 'connected', toolCount: 2, connectedAt: 1700000000000 },
+      failed: { state: 'failed', reason: 'gave-up' },
+      stopped: { state: 'stopped' },
+    })
   })
 })

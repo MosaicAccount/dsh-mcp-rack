@@ -158,6 +158,9 @@ const client: UserConfig = {
     alwaysBundle: (specifier: string) => !CLIENT_EXTERNALS.has(specifier),
   },
   inputOptions: {
+    // CJS 输出不会被 tsdown 当作浏览器产物；这里显式声明平台，既保留浏览器解析，
+    // 又避免构建时出现"platform: 'browser' 被忽略"的警告。
+    platform: 'browser',
     resolve: {
       conditionNames: ['production', 'browser', 'import', 'module', 'default'],
     },

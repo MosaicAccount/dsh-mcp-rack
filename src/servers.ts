@@ -254,6 +254,158 @@ export function readConfigFile(path: string): McpServersResult {
 }
 
 /**
+ * 一条 MCP 服务连接在设置页面上的状态。
+ *
+ * 这些名字来自 bridge 自己的连接状态机：`connecting`、`connected`、`reconnecting`、
+ * `waiting-credentials`、`failed`，加上本插件补的 `stopped`（bridge 的 `closed`）与
+ * `unknown`（本部署的 bridge 还没有状态可读）。`disabled` 表示条目被停用、根本没有挂载。
+ */
+export type McpConnectionState =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'waiting-credentials'
+  | 'failed'
+  | 'stopped'
+  | 'unknown'
+
+/**
+ * 设置页面展示的一条连接状态。
+ *
+ * 它是 bridge 连接状态的一个收窄投影：只保留页面会展示、且能在 Host 与浏览器之间稳定
+ * 传输的字段，原始状态里与客户端无关的成员（例如清理结果）不进入这份线上契约。
+ */
+export interface McpConnectionView {
+  /** 状态机的当前状态。 */
+  state: McpConnectionState
+  /** `connected` 时已注册的工具数量。 */
+  toolCount?: number
+  /** `connected` 时完成连接的时间（epoch 毫秒）。 */
+  connectedAt?: number
+  /** `connecting` / `reconnecting` 时的尝试序号。 */
+  attempt?: number
+  /** `reconnecting` 时的尝试上限。 */
+  maxAttempts?: number
+  /** `reconnecting` 时下一次重试的时间（epoch 毫秒）。 */
+  nextRetryAtMs?: number
+  /** 连接或重连失败时的最后一条错误。 */
+  lastError?: string
+  /** bridge 给出的失败原因（`gave-up`、`reconnect-disabled` 等），用于诊断展示。 */
+  reason?: string
+}
+
+/** 单条连接状态的 schema；设置页面收到的线上形状与之一一对应。 */
+export const McpConnectionSchema: z<McpConnectionView> = z.object({
+  state: z.union([
+    z.const('disabled'),
+    z.const('connecting'),
+    z.const('connected'),
+    z.const('reconnecting'),
+    z.const('waiting-credentials'),
+    z.const('failed'),
+    z.const('stopped'),
+    z.const('unknown'),
+  ]),
+  toolCount: z.number().step(1),
+  connectedAt: z.number(),
+  attempt: z.number().step(1),
+  maxAttempts: z.number().step(1),
+  nextRetryAtMs: z.number(),
+  lastError: z.string(),
+  reason: z.string(),
+})
+
+/** 一条状态错误文本的展示上限：足够定位问题，又不至于把设置文档撑大。 */
+const CONNECTION_ERROR_LIMIT = 300
+
+/** 从任意 JSON 值里取一个非负整数。 */
+function count(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+/** 从任意 JSON 值里取一个 epoch 毫秒值。 */
+function epoch(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+/** 把一条错误收成可展示的一行。 */
+function describeConnectionError(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined
+  return value.length > CONNECTION_ERROR_LIMIT ? `${value.slice(0, CONNECTION_ERROR_LIMIT)}…` : value
+}
+
+/** 读取 `attempt` 与 `maxAttempts`，两个都是可选字段。 */
+function attemptFields(record: Record<string, unknown>): Pick<McpConnectionView, 'attempt' | 'maxAttempts'> {
+  const attempt = count(record.attempt)
+  const maxAttempts = count(record.maxAttempts)
+  return {
+    ...attempt === undefined ? {} : { attempt },
+    ...maxAttempts === undefined ? {} : { maxAttempts },
+  }
+}
+
+/**
+ * 把 bridge 的连接状态（`McpConnectionStatus`）收窄成本包的线上形状。
+ *
+ * bridge 的状态是运行期值，不是本包的类型；这里逐字段读取并只保留认识的成员，旧版
+ * bridge 或未来的新状态都不会让设置页面收到一个读不懂的投影。
+ * @param status - bridge 状态单元格的当前值。
+ * @returns 可发布的连接状态；形状不认识时返回 undefined。
+ */
+export function connectionViewOf(status: unknown): McpConnectionView | undefined {
+  if (typeof status !== 'object' || status === null) return undefined
+  const record = status as Record<string, unknown>
+  switch (record.state) {
+    case 'connecting': {
+      const attempt = count(record.attempt)
+      return { state: 'connecting', ...attempt === undefined ? {} : { attempt } }
+    }
+    case 'connected': {
+      const toolCount = count(record.toolCount)
+      const connectedAt = epoch(record.connectedAt)
+      return {
+        state: 'connected',
+        ...toolCount === undefined ? {} : { toolCount },
+        ...connectedAt === undefined ? {} : { connectedAt },
+      }
+    }
+    case 'reconnecting': {
+      const lastError = describeConnectionError(record.lastError)
+      const nextRetryAtMs = epoch(record.nextRetryAtMs)
+      return {
+        state: 'reconnecting',
+        ...attemptFields(record),
+        ...nextRetryAtMs === undefined ? {} : { nextRetryAtMs },
+        ...lastError === undefined ? {} : { lastError },
+      }
+    }
+    case 'waiting-credentials': {
+      const lastError = describeConnectionError(record.lastError)
+      return { state: 'waiting-credentials', ...lastError === undefined ? {} : { lastError } }
+    }
+    case 'failed': {
+      const lastError = describeConnectionError(record.lastError)
+      const reason = typeof record.reason === 'string' ? record.reason : undefined
+      return {
+        state: 'failed',
+        ...reason === undefined ? {} : { reason },
+        ...lastError === undefined ? {} : { lastError },
+      }
+    }
+    case 'closed':
+      return { state: 'stopped' }
+    default:
+      return undefined
+  }
+}
+
+/** 空的连接状态投影。 */
+export function emptyConnections(): Record<string, McpConnectionView> {
+  return {}
+}
+
+/**
  * 只读的服务来源：不归设置页面写、但确实参与生效清单的层。
  *
  * 设置页面只编辑 `mcpServers`；这些层由 Host 扫描后投影给页面，让"profile 里已经配好

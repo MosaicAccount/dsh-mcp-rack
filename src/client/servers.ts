@@ -41,6 +41,42 @@ export interface McpServerDefinition {
 export type McpServerSource = 'own' | 'deployment' | 'file' | 'legacy'
 
 /**
+ * 一条 MCP 服务连接在设置页面上的状态。
+ *
+ * 名字与 Host 半边的线上契约一致；这里重新声明而不是从 `../servers.ts` 导入，是为了让
+ * 浏览器程序不携带 Host 侧类型。
+ */
+export type McpConnectionState =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'waiting-credentials'
+  | 'failed'
+  | 'stopped'
+  | 'unknown'
+
+/** Host 发布的单条连接状态。 */
+export interface McpConnectionView {
+  /** 状态机的当前状态。 */
+  state: McpConnectionState
+  /** `connected` 时已注册的工具数量。 */
+  toolCount?: number
+  /** `connected` 时完成连接的时间（epoch 毫秒）。 */
+  connectedAt?: number
+  /** `connecting` / `reconnecting` 时的尝试序号。 */
+  attempt?: number
+  /** `reconnecting` 时的尝试上限。 */
+  maxAttempts?: number
+  /** `reconnecting` 时下一次重试的时间（epoch 毫秒）。 */
+  nextRetryAtMs?: number
+  /** 连接或重连失败时的最后一条错误。 */
+  lastError?: string
+  /** bridge 给出的失败原因（`gave-up`、`reconnect-disabled` 等）。 */
+  reason?: string
+}
+
+/**
  * 本页面读写的 `mcp-servers` Loader 条目 Config 段。
  *
  * 0.2.x 里设置命名空间就是 Loader 条目 id，条目 Config schema 即设置段。页面编辑其中
@@ -57,7 +93,54 @@ export interface McpServersConfig {
     file?: Record<string, McpServerDefinition>
     legacy?: Record<string, McpServerDefinition>
   }
+  /** Host 发布的连接状态，按服务名索引；页面只读展示。 */
+  connections?: Record<string, McpConnectionView>
+  /** 手动操作的一次性令牌；Host 每次激活随机生成。 */
+  actionToken?: string
 }
+
+/** 设置页面触发手动操作的固定路由，与 Host 半边一致。 */
+export const MCP_ACTION_PATH = '/mcp-servers/action'
+
+/** 一次手动探测的结果；失败时带上卡住的阶段。 */
+export type McpTestResult =
+  | {
+    ok: true
+    /** 服务声明的工具数量。 */
+    toolCount: number
+    /** 工具列表是否因为上限被截断。 */
+    truncated: boolean
+    /** 服务端在 `initialize` 里自报的名称。 */
+    serverName?: string
+    /** 服务端在 `initialize` 里自报的版本。 */
+    serverVersion?: string
+    /** 连接加列工具的总耗时（毫秒）。 */
+    durationMs?: number
+  }
+  | {
+    ok: false
+    /** 探测在哪个阶段失败。 */
+    stage: 'connect' | 'list'
+    /** 失败原因。 */
+    message: string
+    /** 失败前已经过去的毫秒数。 */
+    durationMs?: number
+  }
+
+/** 一次删除的结果；`restart` 表示需要重启 harness 才完全生效。 */
+export type McpDeleteResult =
+  | { ok: true; restart: boolean; message?: string }
+  | { ok: false; message: string }
+
+/** 一行上最近一次手动操作的状态。 */
+export type McpActionState =
+  | { phase: 'unavailable' }
+  | { phase: 'testing' }
+  | { phase: 'deleting' }
+  | { phase: 'tested'; result: McpTestResult }
+  | { phase: 'test-failed'; message: string }
+  | { phase: 'delete-failed'; message: string }
+  | { phase: 'deleted'; restart: boolean }
 
 /**
  * Host 条目的 Loader id，同时也是浏览器读写设置时使用的命名空间；两半之间的
@@ -78,16 +161,25 @@ export function decodeMcpServersConfig(section: unknown): McpServersConfig | und
   if (typeof section !== 'object' || section === null || Array.isArray(section)) return undefined
   const record = section as Record<string, unknown>
   const servers = record.mcpServers
-  if (servers !== undefined && (typeof servers !== 'object' || servers === null || Array.isArray(servers))) {
-    return undefined
-  }
+  if (servers !== undefined && !isRecord(servers)) return undefined
   const composed = record.composedServers
+  const connections = record.connections
+  const actionToken = record.actionToken
   return {
     mcpServers: (servers ?? {}) as Record<string, McpServerDefinition>,
-    ...typeof composed === 'object' && composed !== null && !Array.isArray(composed)
+    ...isRecord(composed)
       ? { composedServers: composed as NonNullable<McpServersConfig['composedServers']> }
       : {},
+    ...isRecord(connections)
+      ? { connections: connections as Record<string, McpConnectionView> }
+      : {},
+    ...typeof actionToken === 'string' ? { actionToken } : {},
   }
+}
+
+/** 是否是普通对象（不是数组、null 或标量）。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -112,6 +204,85 @@ export function serverTarget(definition: McpServerDefinition): string {
   if (resolveTransport(definition) === 'streamable-http') return definition.url ?? ''
   const args = definition.args ?? []
   return [definition.command ?? '', ...args].filter(part => part !== '').join(' ')
+}
+
+/** 连接状态徽标的色调，决定圆点与文字用哪一组主题色。 */
+export type McpConnectionTone = 'ok' | 'warn' | 'error' | 'idle'
+
+/** 连接状态主文案的字典键。 */
+export type McpConnectionLabel =
+  | 'statusConnecting'
+  | 'statusConnected'
+  | 'statusReconnecting'
+  | 'statusWaitingCredentials'
+  | 'statusFailed'
+  | 'statusStopped'
+  | 'statusUnknown'
+
+/** 列表里一行连接状态的展示摘要；文案由页面字典翻译。 */
+export interface McpConnectionSummary {
+  /** 视觉色调。 */
+  tone: McpConnectionTone
+  /** 主文案键。 */
+  label: McpConnectionLabel
+  /** 已连接时注册的工具数量。 */
+  toolCount?: number
+  /** 重连时的尝试序号与上限。 */
+  attempt?: number
+  /** 重连时的尝试上限。 */
+  maxAttempts?: number
+  /** 失败或重连时的最后一条错误，按原样展示（Host 已截断）。 */
+  error?: string
+}
+
+/**
+ * 把一条连接状态收成页面上的一行摘要。
+ *
+ * 返回 undefined 表示这一行不该显示状态徽标：条目被停用（行上已有"已停用"标签）或者
+ * 这个部署还没有发布该服务的状态。宁可不显示，也不猜一个状态。
+ * @param view - Host 发布的连接状态。
+ * @returns 展示摘要；无需展示时返回 undefined。
+ */
+export function summarizeConnection(view: McpConnectionView | undefined): McpConnectionSummary | undefined {
+  if (view === undefined) return undefined
+  switch (view.state) {
+    case 'disabled':
+      return undefined
+    case 'connected':
+      return {
+        tone: 'ok',
+        label: 'statusConnected',
+        ...view.toolCount === undefined ? {} : { toolCount: view.toolCount },
+      }
+    case 'connecting':
+      return { tone: 'warn', label: 'statusConnecting' }
+    case 'reconnecting':
+      return {
+        tone: 'warn',
+        label: 'statusReconnecting',
+        ...view.attempt === undefined ? {} : { attempt: view.attempt },
+        ...view.maxAttempts === undefined ? {} : { maxAttempts: view.maxAttempts },
+        ...view.lastError === undefined ? {} : { error: view.lastError },
+      }
+    case 'waiting-credentials':
+      return {
+        tone: 'warn',
+        label: 'statusWaitingCredentials',
+        ...view.lastError === undefined ? {} : { error: view.lastError },
+      }
+    case 'failed':
+      return {
+        tone: 'error',
+        label: 'statusFailed',
+        ...view.lastError === undefined && view.reason === undefined
+          ? {}
+          : { error: view.lastError ?? view.reason ?? '' },
+      }
+    case 'stopped':
+      return { tone: 'idle', label: 'statusStopped' }
+    case 'unknown':
+      return { tone: 'idle', label: 'statusUnknown' }
+  }
 }
 
 /** 表单里一行键值对（环境变量或请求头）；两列都由用户逐个填写。 */

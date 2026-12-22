@@ -18,7 +18,9 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import * as McpServers from '../src/index.ts'
-import type { ComposedServers } from '../src/servers.ts'
+import type { ComposedServers, McpConnectionView } from '../src/servers.ts'
+import { ACTION_PATH } from '../src/actions.ts'
+import { fakeRequest, fakeResponse } from './support/http-stub.ts'
 
 const PLUGIN = 'dsh-mcp-servers'
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
@@ -69,9 +71,75 @@ interface BridgeInstance {
   disposed: boolean
 }
 
-/** 读取插件发布给设置页面的只读投影。 */
+/**
+ * bridge 替身的一份连接状态单元格，形状与真实 bridge 的 `connectionStatusOf()`
+ * 返回值一致：可读当前值、订阅变化，并记录订阅者数量供测试等待。
+ */
+class FakeStatusCell {
+  private value: unknown
+  private readonly listeners = new Set<(next: unknown) => void>()
+
+  constructor(initial: unknown) {
+    this.value = initial
+  }
+
+  current(): unknown {
+    return this.value
+  }
+
+  onChange(callback: (next: unknown) => void): () => void {
+    this.listeners.add(callback)
+    return () => { this.listeners.delete(callback) }
+  }
+
+  update(next: unknown): void {
+    this.value = next
+    for (const listener of [...this.listeners]) listener(next)
+  }
+
+  /** 当前订阅者数量：本插件只在页面需要展示状态时才订阅。 */
+  get watchers(): number {
+    return this.listeners.size
+  }
+}
+
+/** 读取当前激活期的一次性动作令牌。 */
+function actionToken(ctx: Context): string {
+  const config = pluginEntry(ctx).fiber?.effectiveConfig as
+    | { actionToken?: { get(): string } }
+    | undefined
+  return config?.actionToken?.get() ?? ''
+}
+
+/** 直接把动作令牌引用改成一个值，模拟 Loader 重置 volatile 引用。 */
+function writeActionToken(ctx: Context, value: string): void {
+  const config = pluginEntry(ctx).fiber?.effectiveConfig as { actionToken?: object } | undefined
+  const ref = config?.actionToken as Record<symbol, unknown> | undefined
+  const write = ref?.[Symbol.for('cosmokit.volatile.write')]
+  if (typeof write !== 'function') throw new Error('actionToken is not a volatile reference')
+  ;(write as (next: unknown) => void).call(ref, value)
+}
+
+/** 从注册好的 webServer 替身里取出动作路由。 */
+function actionRoute(ctx: Context): (req: never, res: never) => void | Promise<void> {
+  const route = (ctx.get('webServer') as FakeWebServer).routes.get(ACTION_PATH)
+  if (route === undefined) throw new Error('the action route is not registered')
+  return route as (req: never, res: never) => void | Promise<void>
+}
+
+/** 读取插件发布给设置页面的连接状态投影。 */
+function connections(ctx: Context): Record<string, McpConnectionView> {
+  const config = pluginEntry(ctx).fiber?.effectiveConfig as
+    | { connections?: { get(): Record<string, McpConnectionView> } }
+    | undefined
+  return config?.connections?.get() ?? {}
+}
+
+/** 读取插件发布给设置页面的只读投影（解析后的配置带 volatile 引用）。 */
 function composedServers(ctx: Context): ComposedServers {
-  const config = pluginEntry(ctx).fiber?.config as { composedServers?: { get(): ComposedServers } } | undefined
+  const config = pluginEntry(ctx).fiber?.effectiveConfig as
+    | { composedServers?: { get(): ComposedServers } }
+    | undefined
   const ref = config?.composedServers
   if (ref === undefined) throw new Error('the resolved config carries no composedServers projection')
   return ref.get()
@@ -97,6 +165,26 @@ async function until(condition: () => boolean): Promise<void> {
   }
 }
 
+/** 只记录路由的 webServer 替身：动作路由通过它注册。 */
+class FakeWebServer extends Service {
+  readonly routes = new Map<string, (req: unknown, res: unknown) => void | Promise<void>>()
+
+  constructor(serviceCtx: Context) { super(serviceCtx, 'webServer') }
+
+  register(route: { path: string; handler: (req: never, res: never) => void | Promise<void> }): () => void {
+    this.routes.set(route.path, route.handler as (req: unknown, res: unknown) => void | Promise<void>)
+    return () => { this.routes.delete(route.path) }
+  }
+}
+
+/** 只提供 `patchPath` 的 profileContext 替身。 */
+class FakeProfile extends Service {
+  patchPath = ''
+  home = ''
+
+  constructor(serviceCtx: Context) { super(serviceCtx, 'profileContext') }
+}
+
 /**
  * 启动一份单行组合，其中 bridge 包解析为一个记录用的替身，这样测试就能观察到插件
  * 创建了哪些 bridge 子插件，而不必真的拉起一个 MCP 服务。
@@ -107,21 +195,49 @@ async function until(condition: () => boolean): Promise<void> {
 async function loadComposition(
   composition: string,
   mountExtra?: (ctx: Context) => Promise<void>,
-): Promise<{ ctx: Context; mounted: unknown[]; instances: BridgeInstance[]; logs: CapturedLog[] }> {
+  options: {
+    status?: boolean
+    /** bridge 替身导出的 `probeServer`；不提供时像旧版 bridge 一样没有这个导出。 */
+    probe?: (ctx: unknown, config: unknown, options?: unknown) => Promise<unknown>
+  } = {},
+): Promise<{
+  ctx: Context
+  mounted: unknown[]
+  instances: BridgeInstance[]
+  statuses: Map<string, FakeStatusCell>
+  logs: CapturedLog[]
+}> {
   root = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-'))
   const configPath = join(root, 'cordis.yml')
   await writeFile(configPath, composition)
   const mounted: unknown[] = []
   const instances: BridgeInstance[] = []
-  const bridge = {
+  const statuses = new Map<string, FakeStatusCell>()
+  const cells = new WeakMap<object, FakeStatusCell>()
+  const bridge: Record<string, unknown> = {
     name: 'mcp-client',
     apply: (bridgeCtx: Context, pluginConfig: unknown) => {
       mounted.push(pluginConfig)
       const instance: BridgeInstance = { config: pluginConfig as { serverName: string }, disposed: false }
       instances.push(instance)
-      bridgeCtx.effect(() => () => { instance.disposed = true })
+      // 单元格挂在 fiber 上，和真实 bridge 一样按 fiber 读取。
+      const cell = new FakeStatusCell({ state: 'connecting', attempt: 0 })
+      cells.set(bridgeCtx.fiber, cell)
+      statuses.set(instance.config.serverName, cell)
+      bridgeCtx.effect(() => () => {
+        instance.disposed = true
+        statuses.delete(instance.config.serverName)
+      })
     },
   }
+  if (options.status !== false) {
+    // 0.2.2 起 bridge 导出它；旧版 bridge 没有这个导出，插件会退回启动结果。
+    bridge.connectionStatusOf = (value: unknown) => {
+      const fiber = (value as { ctx?: { fiber?: object } } | undefined)?.ctx?.fiber
+      return fiber === undefined ? undefined : cells.get(fiber)
+    }
+  }
+  if (options.probe !== undefined) bridge.probeServer = options.probe
   context = new Context()
   context.baseUrl = pathToFileURL(root).href + '/'
   // 先装日志出口再挂插件，才能连激活期的报告一起看到。
@@ -149,7 +265,7 @@ async function loadComposition(
     config: { path: pathToFileURL(configPath).href },
   })
   await context.loader.await()
-  return { ctx: context, mounted, instances, logs }
+  return { ctx: context, mounted, instances, statuses, logs }
 }
 
 /** 所有用例的起始组合：两个启用的服务，外加一个停用的。 */
@@ -304,7 +420,9 @@ describe('真实 Loader 组合', () => {
     await until(() => calls.length === 1)
     const pluginFiber = pluginEntry(ctx).fiber
     expect(calls[0]?.presentation).toEqual({ auto: false })
-    expect(calls[0]?.owner).toBe(pluginFiber)
+    // cordis 4.1 通过 traceable 投影暴露 fiber，身份比较会落到代理对象上；uid 才是
+    // 同一份插件实例的稳定标识。
+    expect((calls[0]?.owner as { uid?: number | null } | undefined)?.uid).toBe(pluginFiber?.uid)
 
     await pluginFiber!.dispose()
     expect(calls[0]?.disposed).toBe(true)
@@ -459,5 +577,427 @@ describe('profile 里已经配好的 MCP 服务', () => {
 
     expect([...liveInstances(instances).keys()]).toEqual(['showdoc'])
     expect(composedServers(ctx).deployment.showdoc?.url).toBe('https://showdoc.invalid/mcp')
+  })
+})
+
+/** 只为让状态变化走进 `settings/document-updated` 发布路径的最小 settings 服务。 */
+class StatusSettings extends Service {
+  constructor(serviceCtx: Context) { super(serviceCtx, 'settings') }
+  configure(_presentation: { auto?: boolean }, _owner?: unknown): () => void {
+    return () => {}
+  }
+}
+
+describe('连接状态投影', () => {
+  it('跟随 bridge 的状态单元格：连接中 → 已连接（含工具数量）', async () => {
+    const { ctx, statuses } = await loadComposition(COMPOSITION)
+
+    await until(() => statuses.get('alpha') !== undefined && statuses.get('alpha')!.watchers === 1)
+    await until(() => connections(ctx).alpha?.state === 'connecting')
+
+    statuses.get('alpha')!.update({ state: 'connected', toolCount: 3, connectedAt: 1700000000000 })
+    await until(() => connections(ctx).alpha?.state === 'connected')
+
+    expect(connections(ctx).alpha).toEqual({
+      state: 'connected',
+      toolCount: 3,
+      connectedAt: 1700000000000,
+    })
+    // 停用的服务没有挂载，也就没有连接状态。
+    expect(connections(ctx).off).toBeUndefined()
+  })
+
+  it('重连与失败状态原样投影到页面', async () => {
+    const { ctx, statuses } = await loadComposition(COMPOSITION)
+    await until(() => statuses.get('beta') !== undefined && statuses.get('beta')!.watchers === 1)
+
+    statuses.get('beta')!.update({
+      state: 'reconnecting',
+      attempt: 2,
+      maxAttempts: 10,
+      nextRetryAtMs: 1700000001000,
+      lastError: 'ECONNREFUSED',
+    })
+    await until(() => connections(ctx).beta?.state === 'reconnecting')
+    expect(connections(ctx).beta).toEqual({
+      state: 'reconnecting',
+      attempt: 2,
+      maxAttempts: 10,
+      nextRetryAtMs: 1700000001000,
+      lastError: 'ECONNREFUSED',
+    })
+
+    statuses.get('beta')!.update({ state: 'failed', reason: 'gave-up', lastError: 'ECONNREFUSED' })
+    await until(() => connections(ctx).beta?.state === 'failed')
+    expect(connections(ctx).beta).toEqual({
+      state: 'failed',
+      reason: 'gave-up',
+      lastError: 'ECONNREFUSED',
+    })
+  })
+
+  it('bridge 没有状态读取器时退回启动结果', async () => {
+    const { ctx } = await loadComposition(COMPOSITION, undefined, { status: false })
+
+    await until(() => connections(ctx).alpha?.state === 'connected')
+    expect(connections(ctx).alpha).toEqual({ state: 'connected' })
+    expect(connections(ctx).beta).toEqual({ state: 'connected' })
+    // 停用的服务不会凭空出现状态。
+    expect(connections(ctx).off).toBeUndefined()
+  })
+
+  it('状态变化补发 settings/document-updated，让浏览器重读表单', async () => {
+    const events: Array<[string, number]> = []
+    const { ctx, statuses } = await loadComposition([
+      `- name: '${PLUGIN}'`,
+      '  config:',
+      '    mcpServers:',
+      '      alpha:',
+      '        command: alpha-server',
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(StatusSettings)
+    })
+
+    ctx.on('settings/document-updated', (ns: string, revision: number) => { events.push([ns, revision]) })
+    await until(() => statuses.get('alpha') !== undefined && statuses.get('alpha')!.watchers === 1)
+
+    statuses.get('alpha')!.update({ state: 'connected', toolCount: 1, connectedAt: 1700000000000 })
+    await until(() => events.length > 0)
+
+    // 设置命名空间就是条目在 profile 补丁里的行 id（组合里没写 id 时由 Loader 生成）。
+    expect(events[0]?.[0]).toBe(pluginEntry(ctx).options.id)
+    expect(events[0]?.[1]).toBeGreaterThan(0)
+  })
+
+  it('部署插入的 bridge 行也带连接状态', async () => {
+    const { ctx, statuses } = await loadComposition([
+      `- name: '${MCP_CLIENT}'`,
+      '  config:',
+      '    serverName: showdoc',
+      '    transport: streamable-http',
+      '    url: https://showdoc.invalid/mcp',
+      `- name: '${PLUGIN}'`,
+      '  config:',
+      '    mcpServers:',
+      '      alpha:',
+      '        command: alpha-server',
+      '',
+    ].join('\n'))
+
+    await until(() => statuses.get('showdoc') !== undefined && statuses.get('showdoc')!.watchers === 1)
+    statuses.get('showdoc')!.update({ state: 'connected', toolCount: 5, connectedAt: 1700000000000 })
+    await until(() => connections(ctx).showdoc?.state === 'connected')
+
+    expect(connections(ctx).showdoc).toMatchObject({ state: 'connected', toolCount: 5 })
+  })
+})
+
+describe('手动操作路由', () => {
+  it('真实探测一次，返回值与工具数量，不触碰运行中的实例', async () => {
+    const probe = vi.fn(async () => ({
+      ok: true,
+      serverInfo: { name: 'showdoc', version: '1.2.3' },
+      toolNames: ['a', 'b'],
+      truncated: false,
+      durationMs: 12,
+      closeConfirmed: true,
+    }))
+    const { ctx } = await loadComposition([
+      '- id: showdoc',
+      `  name: '${MCP_CLIENT}'`,
+      '  config:',
+      '    serverName: showdoc',
+      '    transport: streamable-http',
+      '    url: https://showdoc.invalid/mcp',
+      `- name: '${PLUGIN}'`,
+      '  config:',
+      '    mcpServers:',
+      '      alpha:',
+      '        command: alpha-server',
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    }, { probe })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'test', name: 'showdoc', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+
+    expect(read()).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        action: 'test',
+        test: {
+          ok: true,
+          toolCount: 2,
+          truncated: false,
+          serverName: 'showdoc',
+          serverVersion: '1.2.3',
+          durationMs: 12,
+        },
+      },
+    })
+    expect(probe).toHaveBeenCalledTimes(1)
+    // 探测用的是那一行自己的传输配置，并补上 bridge 直接调用时缺失的清理预算。
+    expect(probe.mock.calls[0]?.[1]).toMatchObject({
+      serverName: 'showdoc',
+      transport: 'streamable-http',
+      url: 'https://showdoc.invalid/mcp',
+      closeTimeoutMs: 5000,
+    })
+  })
+
+  it('令牌不对时拒绝请求，也不触发探测', async () => {
+    const probe = vi.fn(async () => ({ ok: true, toolNames: [], truncated: false }))
+    const { ctx } = await loadComposition(`- name: '${PLUGIN}'\n`, async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    }, { probe })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'test', name: 'alpha', token: 'wrong' })) as never,
+      res as never,
+    )
+    expect(read().status).toBe(403)
+    expect(probe).not.toHaveBeenCalled()
+  })
+
+  it('页面保存设置之后动作令牌仍然可用', async () => {
+    const { ctx } = await loadComposition([
+      `- name: '${PLUGIN}'`,
+      '  config:',
+      '    mcpServers:',
+      '      alpha:',
+      '        command: alpha-server',
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    const before = actionToken(ctx)
+    expect(before).not.toBe('')
+
+    // Loader 在 volatile 写入后会把引用重置成默认值；插件必须把令牌补回去。
+    await pluginEntry(ctx).update({ config: { mcpServers: { beta: { command: 'beta-server' } } } }, false, true)
+    await until(() => actionToken(ctx) !== '')
+    expect(actionToken(ctx)).toBe(before)
+  })
+
+  it('删除部署插入的行：改写 profile 补丁并停掉实例', async () => {
+    const patchPath = join(home!, 'cordis.patch.yml')
+    await writeFile(patchPath, [
+      '# 手写补丁层',
+      '- id: keep',
+      '  name: something',
+      '- insert:',
+      '    - id: showdoc',
+      `      name: "${MCP_CLIENT}"`,
+      '      config:',
+      '        serverName: showdoc',
+      '        transport: streamable-http',
+      '        url: https://showdoc.invalid/mcp',
+      '',
+    ].join('\n'))
+
+    const { ctx, instances } = await loadComposition([
+      '- id: showdoc',
+      `  name: '${MCP_CLIENT}'`,
+      '  config:',
+      '    serverName: showdoc',
+      '    transport: streamable-http',
+      '    url: https://showdoc.invalid/mcp',
+      `- name: '${PLUGIN}'`,
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+      await loaderCtx.plugin(FakeProfile)
+    })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    ;(ctx.get('profileContext') as FakeProfile).patchPath = patchPath
+    const showdoc = liveInstances(instances).get('showdoc')!
+
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'delete', name: 'showdoc', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+
+    expect(read()).toEqual({
+      status: 200,
+      body: { ok: true, action: 'delete', removal: { ok: true, restart: true } },
+    })
+    const text = await readFile(patchPath, 'utf8')
+    expect(text).not.toContain('showdoc')
+    expect(text).toContain('# 手写补丁层')
+    expect(text).toContain('- id: keep')
+    // 空的 insert 列表也一并清掉。
+    expect(text).not.toContain('insert:')
+    // 没有 HMR 文件监听时，运行时行也要立刻停掉。
+    await until(() => showdoc.disposed)
+  })
+
+  it('组合重载把令牌引用重置后也会补回', async () => {
+    const { ctx } = await loadComposition(`- name: '${PLUGIN}'\n`, async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    })
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    const before = actionToken(ctx)
+    expect(before).not.toBe('')
+
+    writeActionToken(ctx, '')
+    expect(actionToken(ctx)).toBe('')
+    ctx.emit('loader/config-update')
+    await until(() => actionToken(ctx) === before)
+  })
+
+  it('删除 harness home 补丁里的行（例如 codegraph）', async () => {
+    const homePatch = join(home!, 'cordis.patch.yml')
+    await writeFile(homePatch, [
+      '# home 层补丁',
+      '- id: keep',
+      '  name: something',
+      '- insert:',
+      '    - id: mcp-codegraph',
+      `      name: "${MCP_CLIENT}"`,
+      '      config:',
+      '        serverName: codegraph',
+      '        transport: stdio',
+      '        command: codegraph',
+      '        args: ["serve", "--mcp"]',
+      '',
+    ].join('\n'))
+
+    const { ctx, instances } = await loadComposition([
+      '- id: mcp-codegraph',
+      `  name: '${MCP_CLIENT}'`,
+      '  config:',
+      '    serverName: codegraph',
+      '    transport: stdio',
+      '    command: codegraph',
+      '    args: ["serve", "--mcp"]',
+      `- name: '${PLUGIN}'`,
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+      await loaderCtx.plugin(FakeProfile)
+    })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    // 只有 home 补丁的部署：profile 补丁没有设置。
+    ;(ctx.get('profileContext') as FakeProfile).home = home!
+    const codegraph = liveInstances(instances).get('codegraph')!
+
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'delete', name: 'codegraph', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+
+    expect(read()).toEqual({
+      status: 200,
+      body: { ok: true, action: 'delete', removal: { ok: true, restart: true } },
+    })
+    const text = await readFile(homePatch, 'utf8')
+    expect(text).not.toContain('codegraph')
+    expect(text).toContain('# home 层补丁')
+    expect(text).toContain('- id: keep')
+    await until(() => codegraph.disposed)
+  })
+
+  it('补丁文件里找不到该行时说明原因，也不停掉实例', async () => {
+    const patchPath = join(home!, 'cordis.patch.yml')
+    await writeFile(patchPath, '# 这里没有 codegraph\n')
+
+    const { ctx, instances } = await loadComposition([
+      '- id: codegraph',
+      `  name: '${MCP_CLIENT}'`,
+      '  config:',
+      '    serverName: codegraph',
+      '    transport: stdio',
+      '    command: codegraph',
+      `- name: '${PLUGIN}'`,
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+      await loaderCtx.plugin(FakeProfile)
+    })
+
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    ;(ctx.get('profileContext') as FakeProfile).patchPath = patchPath
+    const codegraph = liveInstances(instances).get('codegraph')!
+
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'delete', name: 'codegraph', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+
+    const body = read() as { status: number; body: { removal: { ok: boolean; message: string } } }
+    expect(body.status).toBe(200)
+    expect(body.body.removal.ok).toBe(false)
+    expect(body.body.removal.message).toContain('bundle layer')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(codegraph.disposed).toBe(false)
+  })
+
+  it('删除 mcp.json 里的服务：改写文件并卸载实例', async () => {
+    const path = join(home!, 'mcp.json')
+    await writeFile(path, `${JSON.stringify({
+      mcpServers: {
+        fileSrv: { command: 'file-server' },
+        keep: { command: 'keep-server' },
+      },
+    }, null, 2)}\n`)
+
+    const { ctx, instances } = await loadComposition([
+      `- name: '${PLUGIN}'`,
+      '  config:',
+      `    path: ${path}`,
+      '',
+    ].join('\n'), async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    })
+
+    await until(() => liveInstances(instances).has('fileSrv'))
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+    const fileSrv = liveInstances(instances).get('fileSrv')!
+
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'delete', name: 'fileSrv', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+
+    expect(read()).toEqual({
+      status: 200,
+      body: { ok: true, action: 'delete', removal: { ok: true, restart: false } },
+    })
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ mcpServers: { keep: { command: 'keep-server' } } })
+    await until(() => fileSrv.disposed)
+  })
+
+  it('删除不存在的服务时返回原因，不改任何文件', async () => {
+    const { ctx } = await loadComposition(`- name: '${PLUGIN}'\n`, async (loaderCtx) => {
+      await loaderCtx.plugin(FakeWebServer)
+    })
+    await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
+
+    const { res, read } = fakeResponse()
+    await actionRoute(ctx)(
+      fakeRequest(JSON.stringify({ action: 'delete', name: 'missing', token: actionToken(ctx) })) as never,
+      res as never,
+    )
+    expect(read()).toEqual({
+      status: 200,
+      body: { ok: true, action: 'delete', removal: { ok: false, message: 'unknown MCP server "missing"' } },
+    })
   })
 })

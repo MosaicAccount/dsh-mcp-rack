@@ -6,8 +6,16 @@ import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ServerEditor } from './ServerEditor.tsx'
-import type { McpServersStore, McpServersState } from './store.ts'
-import type { McpServerDefinition, McpServerSource } from './servers.ts'
+import type { McpServerRow, McpServersStore, McpServersState } from './store.ts'
+import {
+  summarizeConnection,
+  type McpActionState,
+  type McpConnectionSummary,
+  type McpConnectionView,
+  type McpServerDefinition,
+  type McpServerSource,
+  type McpTransport,
+} from './servers.ts'
 import type { McpKey } from './locales.ts'
 import css from './McpSection.module.css'
 
@@ -16,6 +24,143 @@ const SOURCE_LABEL: Record<Exclude<McpServerSource, 'own'>, McpKey> = {
   deployment: 'sourceDeployment',
   file: 'sourceFile',
   legacy: 'sourceLegacy',
+}
+
+/**
+ * 一行上最近一次手动操作的结果：测试成功/失败、删除成功/失败。
+ * @param props - 操作状态与翻译函数。
+ * @returns 结果文案；没有结果或仍在进行时返回 null（进行中由按钮自身显示）。
+ */
+function ActionNote(props: { action: McpActionState | undefined; t: (key: McpKey) => string }): ReactNode {
+  const { action, t } = props
+  if (action === undefined) return null
+  switch (action.phase) {
+    case 'unavailable':
+      return <span className={css.actionError}>{t('actionsUnavailable')}</span>
+    case 'testing':
+    case 'deleting':
+      return null
+    case 'tested': {
+      const result = action.result
+      if (!result.ok) {
+        const stage = result.stage === 'list' ? t('testStageList') : t('testStageConnect')
+        return <span className={css.actionError}>{[t('testFailed'), stage, result.message].join(' · ')}</span>
+      }
+      const parts = [t('testPassed')]
+      parts.push(`${result.toolCount} ${t(result.toolCount === 1 ? 'statusTool' : 'statusTools')}`)
+      if (result.durationMs !== undefined) parts.push(`${result.durationMs} ms`)
+      if (result.serverName !== undefined) {
+        parts.push([result.serverName, result.serverVersion].filter(part => part !== undefined).join(' '))
+      }
+      if (result.truncated) parts.push(t('testTruncated'))
+      return <span className={css.actionOk}>{parts.join(' · ')}</span>
+    }
+    case 'test-failed':
+      return <span className={css.actionError}>{[t('testFailed'), action.message].join(' · ')}</span>
+    case 'delete-failed':
+      return <span className={css.actionError}>{[t('deleteFailed'), action.message].join(' · ')}</span>
+    case 'deleted':
+      return <span className={css.actionOk}>{action.restart ? t('deletedRestart') : t('deleted')}</span>
+  }
+}
+
+/**
+ * 一行右侧的操作按钮：编辑（仅可编辑条目）、测试、删除。
+ * @param props - 行、操作状态与三个回调。
+ * @returns 操作按钮组。
+ */
+function RowActions(props: {
+  row: McpServerRow
+  action: McpActionState | undefined
+  writable: boolean
+  actionsAvailable: boolean
+  t: (key: McpKey) => string
+  onEdit: () => void
+  onTest: () => void
+  onConfirm: () => void
+}): ReactNode {
+  const { row, action, writable, actionsAvailable, t, onEdit, onTest, onConfirm } = props
+  const busy = action?.phase === 'testing' || action?.phase === 'deleting'
+  // 自己的条目走设置表单，不需要动作令牌；测试与只读行走 Host 路由，令牌缺席时禁用。
+  const deleteDisabled = busy || (row.editable ? !writable : !actionsAvailable)
+  return (
+    <span className={css.rowActions}>
+      {row.editable ? (
+        <Button variant="outline" size="sm" disabled={!writable || busy} onClick={onEdit}>
+          {t('editServer')}
+        </Button>
+      ) : null}
+      <Button variant="outline" size="sm" disabled={busy || !actionsAvailable} onClick={onTest}>
+        {action?.phase === 'testing' ? t('testing') : t('testServer')}
+      </Button>
+      <Button variant="outline" size="sm" disabled={deleteDisabled} onClick={onConfirm}>
+        {action?.phase === 'deleting' ? t('deleting') : t('removeServer')}
+      </Button>
+    </span>
+  )
+}
+
+/** 状态色调 → 圆点颜色类。 */
+const TONE_DOT: Record<McpConnectionSummary['tone'], string> = {
+  ok: css.statusOk ?? '',
+  warn: css.statusWarn ?? '',
+  error: css.statusError ?? '',
+  idle: css.statusIdle ?? '',
+}
+
+/**
+ * 给一行服务渲染连接状态；没有可展示的状态时什么也不渲染。
+ * @param props - Host 发布的状态与翻译函数。
+ * @returns 状态徽标或 null。
+ */
+function RowConnection(props: {
+  view: McpConnectionView | undefined
+  transport: McpTransport
+  t: (key: McpKey) => string
+}): ReactNode {
+  const summary = summarizeConnection(props.view)
+  return summary === undefined
+    ? null
+    : <ConnectionBadge summary={summary} transport={props.transport} t={props.t} />
+}
+
+/**
+ * 一行连接状态：一个带色圆点、一句状态文案，以及工具数量/重试次数/错误详情。
+ *
+ * 状态来自 Host 发布的只读投影；这里不推导任何连接状态，只负责展示。
+ * @param props - 已翻译文案的摘要与翻译函数。
+ * @returns 状态徽标；摘要为空时不渲染（由调用方决定是否调用）。
+ */
+function ConnectionBadge(props: {
+  summary: McpConnectionSummary
+  transport: McpTransport
+  t: (key: McpKey) => string
+}): ReactNode {
+  const { summary, transport, t } = props
+  // stdio 的 ENOENT 几乎总是命令没装或不在 harness 的 PATH 里；一条提示比裸错误好用。
+  const missingCommand = transport === 'stdio' && summary.error?.includes('ENOENT') === true
+  const retry = summary.attempt === undefined
+    ? undefined
+    : `${t('statusRetry')} ${summary.attempt}`
+      + (summary.maxAttempts === undefined ? '' : `/${summary.maxAttempts}`)
+  return (
+    <span className={css.rowStatus}>
+      <span className={css.statusChip}>
+        <span className={`${css.statusDot} ${TONE_DOT[summary.tone]}`} aria-hidden="true" />
+        <span>{t(summary.label)}</span>
+        {summary.toolCount === undefined
+          ? null
+          : (
+              <span className={css.statusMeta}>
+                {`${summary.toolCount} ${t(summary.toolCount === 1 ? 'statusTool' : 'statusTools')}`}
+              </span>
+            )}
+        {retry === undefined ? null : <span className={css.statusMeta}>{retry}</span>}
+      </span>
+      {summary.error === undefined ? null : <span className={css.statusDetail}>{summary.error}</span>}
+      {missingCommand ? <span className={css.actionNote}>{t('hintCommandMissing')}</span> : null}
+    </span>
+  )
 }
 
 /** {@link McpSection} 在注册侧依赖的东西。 */
@@ -68,8 +213,10 @@ export function McpSection(props: McpSectionProps): ReactNode {
     if (controller.store.getSnapshot().error === null) closeEditor()
   }, [controller, closeEditor])
 
-  const remove = useCallback(async (name: string): Promise<void> => {
-    await controller.remove(name)
+  // 自己的条目走设置表单；部署行 / mcp.json / 旧版 servers 层由 Host 改写它所在的配置层。
+  const removeRow = useCallback(async (row: McpServerRow): Promise<void> => {
+    if (row.source === 'own') await controller.remove(row.name)
+    else await controller.removeRemote(row.name)
     setConfirming(null)
   }, [controller])
 
@@ -82,6 +229,9 @@ export function McpSection(props: McpSectionProps): ReactNode {
       {state.status === 'unavailable' ? <p className={css.notice} role="alert">{t('loadFailed')}</p> : null}
       {state.status === 'ready' && !state.writable
         ? <p className={css.notice}>{t('readOnly')}</p>
+        : null}
+      {state.status === 'ready' && !state.actionsAvailable
+        ? <p className={css.notice}>{t('actionsUnavailable')}</p>
         : null}
       {state.error === null ? null : <p className={css.error} role="alert">{t(state.error)}</p>}
 
@@ -104,33 +254,27 @@ export function McpSection(props: McpSectionProps): ReactNode {
                       )}
                       {row.enabled ? null : <span className={css.rowTag}>{t('disabled')}</span>}
                     </span>
-                    {row.editable ? (
-                      <span className={css.rowActions}>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={!state.writable}
-                          onClick={() => { setEditingName(row.name) }}
-                        >
-                          {t('editServer')}
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          disabled={!state.writable}
-                          onClick={() => { setConfirming(row.name) }}
-                        >
-                          {t('removeServer')}
-                        </Button>
-                      </span>
-                    ) : null}
+                    <RowActions
+                      row={row}
+                      action={state.actions[row.name]}
+                      writable={state.writable}
+                      actionsAvailable={state.actionsAvailable}
+                      t={t}
+                      onEdit={() => { setEditingName(row.name) }}
+                      onTest={() => { void controller.test(row.name) }}
+                      onConfirm={() => { setConfirming(row.name) }}
+                    />
                   </div>
                   <span className={css.rowTarget}>{row.target}</span>
+                  <RowConnection view={row.connection} transport={row.transport} t={t} />
+                  <ActionNote action={state.actions[row.name]} t={t} />
 
-                  {!row.editable || confirming !== row.name ? null : (
+                  {confirming !== row.name ? null : (
                     <div className={css.confirm}>
                       <span className={css.confirmText}>{t('removeTitle')}</span>
-                      <span className={css.hint}>{t('removeDescription')}</span>
+                      <span className={css.hint}>
+                        {row.source === 'own' ? t('removeDescription') : t('removeRemoteDescription')}
+                      </span>
                       <div className={css.editorActions}>
                         <Button variant="outline" size="sm" onClick={() => { setConfirming(null) }}>
                           {t('cancel')}
@@ -139,10 +283,10 @@ export function McpSection(props: McpSectionProps): ReactNode {
                           variant="outline"
                           size="sm"
                           className={css.dangerButton}
-                          disabled={state.saving}
-                          onClick={() => { void remove(row.name) }}
+                          disabled={state.saving || state.actions[row.name]?.phase === 'deleting'}
+                          onClick={() => { void removeRow(row) }}
                         >
-                          {t('removeConfirm')}
+                          {state.actions[row.name]?.phase === 'deleting' ? t('deleting') : t('removeConfirm')}
                         </Button>
                       </div>
                     </div>

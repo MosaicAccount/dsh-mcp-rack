@@ -6,7 +6,7 @@ import { useSyncExternalStore } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { McpSection } from '../src/client/McpSection.tsx'
 import type { McpSectionProps } from '../src/client/McpSection.tsx'
-import type { McpServersStore, McpServersState } from '../src/client/store.ts'
+import type { McpServerRow, McpServersStore, McpServersState } from '../src/client/store.ts'
 import { en } from '../src/client/locales.ts'
 
 // 运行期这些基础控件由外壳通过模块表共享；Node 测试渲染替身，而不是渲染已发布包的
@@ -24,6 +24,8 @@ const READY: McpServersState = {
   writable: true,
   error: null,
   saving: false,
+  actions: {},
+  actionsAvailable: true,
   rows: [
     {
       name: 'alpha',
@@ -63,6 +65,8 @@ interface FakeController {
   controller: McpServersStore
   save: ReturnType<typeof vi.fn>
   remove: ReturnType<typeof vi.fn>
+  test: ReturnType<typeof vi.fn>
+  removeRemote: ReturnType<typeof vi.fn>
   /** 渲染所用的状态源；测试可以在写入被"拒绝"时改它。 */
   servers: FakeServersStore
 }
@@ -95,11 +99,15 @@ function renderSection(state: McpServersState): FakeController {
   const servers = new FakeServersStore(state)
   const save = vi.fn(async () => undefined)
   const remove = vi.fn(async () => undefined)
+  const test = vi.fn(async () => undefined)
+  const removeRemote = vi.fn(async () => undefined)
   const controller = {
     store: servers,
     load: vi.fn(),
     save,
     remove,
+    test,
+    removeRemote,
     dispose: vi.fn(),
   } as unknown as McpServersStore
   // useServers 是外壳合成的选择器 hook：替身里用真正的订阅实现，这样写入之后
@@ -113,7 +121,7 @@ function renderSection(state: McpServersState): FakeController {
     t,
   } as unknown as McpSectionProps
   render(<McpSection {...props} />)
-  return { controller, save, remove, servers }
+  return { controller, save, remove, test, removeRemote, servers }
 }
 
 describe('McpSection', () => {
@@ -126,6 +134,45 @@ describe('McpSection', () => {
     expect(screen.getByText(en.disabled)).toBeDefined()
     // 页面只覆盖 profile 层：就绪态下必须说明 mcp.json / 旧 servers 层不在这里列出。
     expect(screen.getByText(en.scopeHint)).toBeDefined()
+  })
+
+  it('在行上显示连接状态、工具数量与失败原因', () => {
+    const rows: McpServerRow[] = READY.rows.map(row => row.name === 'alpha'
+      ? { ...row, connection: { state: 'connected', toolCount: 2, connectedAt: 1 } }
+      : row.name === 'from-profile'
+        ? { ...row, connection: { state: 'failed', lastError: 'ECONNREFUSED' } }
+        : row)
+    renderSection({ ...READY, rows })
+
+    expect(screen.getByText(en.statusConnected)).toBeDefined()
+    expect(screen.getByText('2 tools')).toBeDefined()
+    expect(screen.getByText(en.statusFailed)).toBeDefined()
+    expect(screen.getByText('ECONNREFUSED')).toBeDefined()
+    // 停用的服务没有连接状态：只有"已停用"标签，不出现任何连接徽标。
+    expect(screen.queryByText(en.statusStopped)).toBeNull()
+    expect(screen.queryByText(en.statusConnecting)).toBeNull()
+  })
+
+  it('stdio 命令缺失时给出 ENOENT 提示，HTTP 行不显示', () => {
+    const rows: McpServerRow[] = READY.rows.map(row => row.name === 'alpha'
+      ? { ...row, connection: { state: 'failed', lastError: 'Error: spawn codegraph ENOENT' } }
+      : row.name === 'from-profile'
+        ? { ...row, connection: { state: 'failed', lastError: 'ENOENT' } }
+        : row)
+    renderSection({ ...READY, rows })
+    // 只有 stdio 行（alpha）出现提示。
+    expect(screen.getAllByText(en.hintCommandMissing)).toHaveLength(1)
+  })
+
+  it('重连中显示尝试次数', () => {
+    const rows: McpServerRow[] = READY.rows.map(row => row.name === 'alpha'
+      ? { ...row, connection: { state: 'reconnecting', attempt: 2, maxAttempts: 10, lastError: 'ECONNREFUSED' } }
+      : row)
+    renderSection({ ...READY, rows })
+
+    expect(screen.getByText(en.statusReconnecting)).toBeDefined()
+    expect(screen.getByText(`${en.statusRetry} 2/10`)).toBeDefined()
+    expect(screen.getByText('ECONNREFUSED')).toBeDefined()
   })
 
   it('命名空间不可用时给出提示，而不是显示空列表', () => {
@@ -144,6 +191,18 @@ describe('McpSection', () => {
     // 只有 mcp.json 服务的部署显示的就是这个空态，说明必须仍然在场。
     expect(screen.getByText(en.scopeHint)).toBeDefined()
     expect(screen.queryByLabelText(en.name)).toBeNull()
+  })
+
+  it('Host 未发布动作令牌时禁用测试与只读行删除，并提示重启', () => {
+    renderSection({ ...READY, actionsAvailable: false })
+    expect(screen.getByText(en.actionsUnavailable)).toBeDefined()
+    // 三行的测试按钮全部禁用；本插件条目的删除仍可用（走设置表单）。
+    for (const button of screen.getAllByText(en.testServer)) {
+      expect(button).toHaveProperty('disabled', true)
+    }
+    const removes = screen.getAllByText(en.removeServer)
+    expect(removes[0]).toHaveProperty('disabled', false)
+    expect(removes[2]).toHaveProperty('disabled', true)
   })
 
   it('只读部署下锁住所有编辑入口', () => {
@@ -350,13 +409,57 @@ describe('McpSection', () => {
     expect(screen.queryByText(en.removeTitle)).toBeNull()
   })
 
-  it('把 profile 里已有的服务只读列出，不提供编辑与删除入口', () => {
+  it('把 profile 里已有的服务只读列出：只能测试与删除，不能编辑', () => {
     renderSection(READY)
     expect(screen.getByText('from-profile')).toBeDefined()
     expect(screen.getByText(en.sourceDeployment)).toBeDefined()
-    // 只有两台可写服务各自有编辑/删除按钮；只读行没有。
+    // 编辑只属于本插件保存的条目；测试与删除对每一行都可用。
     expect(screen.getAllByText(en.editServer)).toHaveLength(2)
-    expect(screen.getAllByText(en.removeServer)).toHaveLength(2)
+    expect(screen.getAllByText(en.testServer)).toHaveLength(3)
+    expect(screen.getAllByText(en.removeServer)).toHaveLength(3)
+  })
+
+  it('测试按钮调用 controller.test，并显示探测结果', async () => {
+    const { test, servers } = renderSection(READY)
+    fireEvent.click(screen.getAllByText(en.testServer)[0]!)
+    await waitFor(() => { expect(test).toHaveBeenCalledWith('alpha') })
+
+    servers.set({
+      actions: {
+        alpha: {
+          phase: 'tested',
+          result: { ok: true, toolCount: 2, truncated: false, durationMs: 12, serverName: 'alpha', serverVersion: '1.0' },
+        },
+      },
+    })
+    await waitFor(() => { expect(screen.getByText(/Test passed/)).toBeDefined() })
+    expect(screen.getByText(/2 tools/)).toBeDefined()
+    expect(screen.getByText(/alpha 1.0/)).toBeDefined()
+  })
+
+  it('显示探测失败阶段与删除失败原因', async () => {
+    renderSection({
+      ...READY,
+      actions: {
+        alpha: { phase: 'tested', result: { ok: false, stage: 'list', message: 'boom' } },
+        'from-profile': { phase: 'delete-failed', message: 'permission denied' },
+      },
+    })
+    expect(screen.getByText(/Test failed · list tools · boom/)).toBeDefined()
+    expect(screen.getByText(/Delete failed · permission denied/)).toBeDefined()
+  })
+
+  it('只读行的删除走 controller.removeRemote，并显示需要重启', async () => {
+    const { removeRemote, remove, servers } = renderSection(READY)
+    // [2] 是部署插入的 from-profile 行。
+    fireEvent.click(screen.getAllByText(en.removeServer)[2]!)
+    expect(screen.getByText(en.removeRemoteDescription)).toBeDefined()
+    fireEvent.click(screen.getByText(en.removeConfirm))
+    await waitFor(() => { expect(removeRemote).toHaveBeenCalledWith('from-profile') })
+    expect(remove).not.toHaveBeenCalled()
+
+    servers.set({ actions: { 'from-profile': { phase: 'deleted', restart: true } } })
+    await waitFor(() => { expect(screen.getByText(en.deletedRestart)).toBeDefined() })
   })
 
   it('关闭编辑器时不写入', () => {

@@ -14,11 +14,16 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import {
+  MCP_ACTION_PATH,
   resolveTransport,
   serverTarget,
+  type McpActionState,
+  type McpConnectionView,
+  type McpDeleteResult,
   type McpServerDefinition,
   type McpServerSource,
   type McpServersConfig,
+  type McpTestResult,
   type McpTransport,
 } from './servers.ts'
 
@@ -46,6 +51,17 @@ export interface McpServerRow {
   readonly editable: boolean
   /** 该条目是被用户层覆盖的，而不是由部署组合出来的。 */
   readonly overridden: boolean
+  /** Host 发布的连接状态；这个部署还没有发布该服务时缺席。 */
+  readonly connection?: McpConnectionView
+}
+
+/** 手动操作的响应体；页面只读取自己需要的字段。 */
+interface ActionResponse {
+  ok: boolean
+  action?: 'test' | 'delete'
+  test?: McpTestResult
+  removal?: McpDeleteResult
+  error?: string
 }
 
 /** MCP 区块渲染所需的状态。 */
@@ -60,6 +76,13 @@ export interface McpServersState {
   error: 'refused' | null
   /** 是否有写入正在进行。 */
   saving: boolean
+  /** 每行最近一次手动操作；键是服务名。 */
+  actions: Record<string, McpActionState>
+  /**
+   * 本部署是否提供手动操作。设置文档里没有 Host 注入的令牌时（插件 Host 半边还是旧
+   * 版本，或页面在令牌发布前就读了文档），按钮应当禁用并提示重启，而不是点击后才报错。
+   */
+  actionsAvailable: boolean
 }
 
 /**
@@ -96,11 +119,16 @@ export function mountSignature(definition: McpServerDefinition): string {
   ])
 }
 
+/** 取一条错误的可读说明。 */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 /** 持有 MCP 设置页面这份服务清单副本及其写入逻辑。 */
 export class McpServersStore {
   /** 供已注册的 MCP 区块共享、可安全用于 uSES 的状态源。 */
   readonly store: SnapshotStore<McpServersState> = createSnapshotStore<McpServersState>({
-    status: 'loading', rows: [], writable: false, error: null, saving: false,
+    status: 'loading', rows: [], writable: false, error: null, saving: false, actions: {}, actionsAvailable: false,
   })
 
   private following: (() => void) | undefined
@@ -141,6 +169,101 @@ export class McpServersStore {
    */
   async remove(name: string): Promise<void> {
     await this.write([{ op: 'unset', path: ['mcpServers', name] }], name, undefined)
+  }
+
+  /**
+   * 手动探测一个服务：连接、列工具、断开，不触碰正在运行的实例。
+   * @param name - 服务名。
+   * @returns 结果写入 `actions` 之后才 settle；失败也写进同一处。
+   */
+  async test(name: string): Promise<void> {
+    if (this.busy(name)) return
+    if (!this.actionsAvailable()) {
+      this.patchAction(name, { phase: 'unavailable' })
+      return
+    }
+    this.patchAction(name, { phase: 'testing' })
+    try {
+      const response = await this.invoke('test', name)
+      if (response.test === undefined) throw new Error('the harness returned no test result')
+      this.patchAction(name, { phase: 'tested', result: response.test })
+    } catch (error: unknown) {
+      this.patchAction(name, { phase: 'test-failed', message: messageOf(error) })
+    }
+  }
+
+  /**
+   * 删除一条不归设置表单管的服务：Host 按它所在的层改写 profile 补丁或 `mcp.json`。
+   * @param name - 服务名。
+   * @returns 删除结果写入 `actions` 之后才 settle。
+   */
+  async removeRemote(name: string): Promise<void> {
+    if (this.busy(name)) return
+    if (!this.actionsAvailable()) {
+      this.patchAction(name, { phase: 'unavailable' })
+      return
+    }
+    this.patchAction(name, { phase: 'deleting' })
+    try {
+      const response = await this.invoke('delete', name)
+      const removal = response.removal
+      if (removal === undefined) throw new Error('the harness returned no delete result')
+      if (!removal.ok) throw new Error(removal.message)
+      this.patchAction(name, { phase: 'deleted', restart: removal.restart })
+    } catch (error: unknown) {
+      this.patchAction(name, { phase: 'delete-failed', message: messageOf(error) })
+    }
+  }
+
+  /** 本部署是否发布了动作令牌。 */
+  private actionsAvailable(): boolean {
+    const token = this.form.getSnapshot().value?.actionToken
+    return typeof token === 'string' && token !== ''
+  }
+
+  /** 这一行是否已有操作在跑。 */
+  private busy(name: string): boolean {
+    const phase = this.store.getSnapshot().actions[name]?.phase
+    return phase === 'testing' || phase === 'deleting'
+  }
+
+  /** 更新一行的手动操作状态。 */
+  private patchAction(name: string, action: McpActionState): void {
+    this.store.update((state) => { state.actions = { ...state.actions, [name]: action } })
+  }
+
+  /**
+   * 调一次 Host 的动作路由。
+   * @param action - 要执行的操作。
+   * @param name - 服务名。
+   * @returns 已经确认 `ok: true` 的响应。
+   */
+  private async invoke(action: 'test' | 'delete', name: string): Promise<ActionResponse> {
+    const token = this.form.getSnapshot().value?.actionToken
+    if (typeof token !== 'string' || token === '') {
+      throw new Error('manual actions are not available in this deployment')
+    }
+    const response = await fetch(MCP_ACTION_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action, name, token }),
+      credentials: 'same-origin',
+    })
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch {
+      body = undefined
+    }
+    const record = typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? body as Record<string, unknown>
+      : undefined
+    const error = record !== undefined && typeof record.error === 'string' ? record.error : undefined
+    if (!response.ok) throw new Error(error ?? `HTTP ${String(response.status)}`)
+    if (record === undefined || record.ok !== true) {
+      throw new Error(error ?? 'the harness rejected the action')
+    }
+    return body as ActionResponse
   }
 
   /** 停止跟随该条目表单。 */
@@ -204,12 +327,14 @@ export class McpServersStore {
     }
     const servers = snapshot.value?.mcpServers ?? {}
     const composed = snapshot.value?.composedServers
+    const connections = snapshot.value?.connections ?? {}
     const overridden = userServerMap(snapshot.user)
     // 页面把四层都渲染出来。同名时以**真正在跑**的那一层为准：部署插入的 bridge 行
     // 优先于页面写入的条目（Host 也不会重复挂载后者），然后是文件层与遗留层。
     const rows = new Map<string, McpServerRow>()
     const put = (name: string, definition: McpServerDefinition, source: McpServerSource): void => {
       if (rows.has(name)) return
+      const connection = connections[name]
       rows.set(name, {
         name,
         definition,
@@ -219,6 +344,7 @@ export class McpServersStore {
         source,
         editable: source === 'own',
         overridden: source === 'own' && Object.hasOwn(overridden, name),
+        ...connection === undefined ? {} : { connection },
       })
     }
     for (const [name, definition] of Object.entries(composed?.deployment ?? {})) put(name, definition, 'deployment')
@@ -230,6 +356,7 @@ export class McpServersStore {
       state.rows = [...rows.values()].sort((left, right) => left.name.localeCompare(right.name))
       state.writable = snapshot.writable
       state.error = null
+      state.actionsAvailable = this.actionsAvailable()
     })
   }
 }

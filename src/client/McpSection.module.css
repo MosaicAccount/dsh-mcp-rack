@@ -114,6 +114,81 @@
   overflow-wrap: anywhere;
 }
 
+/* 连接状态：一行圆点 + 文案，必要时下面再跟一行错误详情。颜色全部走状态 token，
+   因此浅色/深色主题下都保持同一层级的对比度。 */
+.rowStatus {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.statusChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.statusDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-idle-primary);
+}
+
+.statusOk {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.statusWarn {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.statusError {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.statusIdle {
+  background: var(--dsw-alias-state-idle-primary);
+}
+
+/* 工具数量与重试次数是状态的补充信息，比状态本身弱一级。 */
+.statusMeta {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.statusDetail {
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+}
+
+/* 手动操作的结果：一行小字，成功用状态色、失败用错误色，诊断文本允许换行。 */
+.actionNote,
+.actionOk,
+.actionError {
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.actionNote {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.actionOk {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.actionError {
+  color: var(--dsw-alias-state-error-primary);
+}
+
 .confirm {
   border-radius: 12px;
   background: var(--dsw-alias-bg-module-platform);

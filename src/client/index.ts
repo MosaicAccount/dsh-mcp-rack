@@ -27,8 +27,26 @@ export type { McpSectionInjected, McpSectionProps } from './McpSection.tsx'
 export type { ServerEditorProps } from './ServerEditor.tsx'
 export type { McpKey } from './locales.ts'
 export type { McpServerRow, McpServersState } from './store.ts'
-export type { McpServerDefinition, McpServersConfig, McpTransport, ServerDraft } from './servers.ts'
-export { MCP_SERVERS_NAMESPACE, decodeMcpServersConfig } from './servers.ts'
+export type {
+  McpActionState,
+  McpConnectionLabel,
+  McpConnectionState,
+  McpConnectionSummary,
+  McpConnectionTone,
+  McpConnectionView,
+  McpDeleteResult,
+  McpServerDefinition,
+  McpServersConfig,
+  McpTestResult,
+  McpTransport,
+  ServerDraft,
+} from './servers.ts'
+export {
+  MCP_ACTION_PATH,
+  MCP_SERVERS_NAMESPACE,
+  decodeMcpServersConfig,
+  summarizeConnection,
+} from './servers.ts'
 export { McpServersStore, mountSignature } from './store.ts'
 export { McpSection } from './McpSection.tsx'
 

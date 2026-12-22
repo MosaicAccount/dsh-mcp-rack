@@ -6,10 +6,11 @@
  * "写入被拒绝时页面展示的是存下来的值"，以及"Host 补齐默认字段不算拒绝"。
  */
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { McpServersStore } from '../src/client/store.ts'
+import { MCP_ACTION_PATH } from '../src/client/servers.ts'
 import type { McpServerDefinition, McpServersConfig } from '../src/client/servers.ts'
 
 // 快照 store 引擎属于外壳的冻结模块表（zustand/immer 随外壳发行），Node 测试里无法
@@ -167,6 +168,29 @@ describe('McpServersStore.derive', () => {
     expect(rows.get('pageOnly')?.definition.command).toBe('page')
     expect(rows.get('pageOnly')?.editable).toBe(true)
     expect(rows.get('fileOnly')?.source).toBe('file')
+  })
+
+  it('把 Host 发布的连接状态挂到对应行上', () => {
+    const form = new FakeConfigForm({
+      value: {
+        mcpServers: { own: { command: 'own-server' }, off: { command: 'x', enabled: false } },
+        connections: {
+          own: { state: 'connected', toolCount: 2, connectedAt: 1700000000000 },
+          ghost: { state: 'failed' },
+        },
+      },
+      user: { mcpServers: {} },
+    })
+    const store = new McpServersStore(form)
+    store.load()
+
+    const rows = new Map(store.store.getSnapshot().rows.map(row => [row.name, row]))
+    expect(rows.get('own')?.connection)
+      .toEqual({ state: 'connected', toolCount: 2, connectedAt: 1700000000000 })
+    // 停用的条目没有连接，也就没有状态。
+    expect(rows.get('off')?.connection).toBeUndefined()
+    // 没有对应行的状态不会凭空造出一行。
+    expect(rows.has('ghost')).toBe(false)
   })
 
   it('把条目 Config 段拍平成按名称排序的行', () => {
@@ -369,5 +393,100 @@ describe('McpServersStore 错误状态', () => {
     form.accept = true
     await store.save('alpha', ALPHA)
     expect(store.store.getSnapshot()).toMatchObject({ error: null, rows: [{ name: 'alpha' }] })
+  })
+})
+
+describe('McpServersStore 手动操作', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  /** 一份带动作令牌的就绪表单。 */
+  function withToken(): FakeConfigForm {
+    return new FakeConfigForm({
+      value: { mcpServers: { alpha: { command: 'alpha-server' } }, actionToken: 'tok' },
+      user: { mcpServers: {} },
+    })
+  }
+
+  /** 固定响应体与状态码的 fetch 替身。 */
+  function stubFetch(body: unknown, status = 200) {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('测试成功后记录工具数量与耗时，并带上令牌', async () => {
+    const fetchMock = stubFetch({
+      ok: true,
+      action: 'test',
+      test: { ok: true, toolCount: 2, truncated: false, durationMs: 5 },
+    })
+    const store = new McpServersStore(withToken())
+    store.load()
+    await store.test('alpha')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe(MCP_ACTION_PATH)
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string)).toEqual({ action: 'test', name: 'alpha', token: 'tok' })
+    expect(store.store.getSnapshot().actions.alpha).toEqual({
+      phase: 'tested',
+      result: { ok: true, toolCount: 2, truncated: false, durationMs: 5 },
+    })
+  })
+
+  it('探测失败是一次正常结果，而不是请求失败', async () => {
+    stubFetch({ ok: true, action: 'test', test: { ok: false, stage: 'list', message: 'boom' } })
+    const store = new McpServersStore(withToken())
+    store.load()
+    await store.test('alpha')
+    expect(store.store.getSnapshot().actions.alpha).toEqual({
+      phase: 'tested',
+      result: { ok: false, stage: 'list', message: 'boom' },
+    })
+  })
+
+  it('没有动作令牌时不发请求，标记为不可用', async () => {
+    const fetchMock = stubFetch({ ok: true })
+    const form = new FakeConfigForm({ value: { mcpServers: { alpha: { command: 'x' } } }, user: { mcpServers: {} } })
+    const store = new McpServersStore(form)
+    store.load()
+    expect(store.store.getSnapshot().actionsAvailable).toBe(false)
+    await store.test('alpha')
+    await store.removeRemote('alpha')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(store.store.getSnapshot().actions.alpha).toEqual({ phase: 'unavailable' })
+  })
+
+  it('删除成功记录是否需要重启；被拒绝时记录原因', async () => {
+    stubFetch({ ok: true, action: 'delete', removal: { ok: true, restart: true } })
+    const store = new McpServersStore(withToken())
+    store.load()
+    await store.removeRemote('alpha')
+    expect(store.store.getSnapshot().actions.alpha).toEqual({ phase: 'deleted', restart: true })
+
+    vi.unstubAllGlobals()
+    stubFetch({ ok: true, action: 'delete', removal: { ok: false, message: 'permission denied' } })
+    const second = new McpServersStore(withToken())
+    second.load()
+    await second.removeRemote('alpha')
+    expect(second.store.getSnapshot().actions.alpha).toEqual({
+      phase: 'delete-failed',
+      message: 'permission denied',
+    })
+  })
+
+  it('协议层错误以响应里的原因呈现', async () => {
+    stubFetch({ ok: false, error: 'action token mismatch' }, 403)
+    const store = new McpServersStore(withToken())
+    store.load()
+    await store.removeRemote('alpha')
+    expect(store.store.getSnapshot().actions.alpha).toEqual({
+      phase: 'delete-failed',
+      message: 'action token mismatch',
+    })
   })
 })

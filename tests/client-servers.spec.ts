@@ -11,6 +11,7 @@ import {
   emptyDraft,
   resolveTransport,
   serverTarget,
+  summarizeConnection,
   validateDraft,
 } from '../src/client/servers.ts'
 
@@ -215,5 +216,62 @@ describe('validateDraft', () => {
     draft.command = 'x'
     draft.env = [{ key: '', value: '' }]
     expect(validateDraft(draft)).toBeNull()
+  })
+})
+
+describe('连接状态', () => {
+  it('把 connections 层读进设置段，非法形状当作缺席', () => {
+    expect(decodeMcpServersConfig({
+      mcpServers: {},
+      connections: { alpha: { state: 'connected', toolCount: 2 } },
+    })).toEqual({
+      mcpServers: {},
+      connections: { alpha: { state: 'connected', toolCount: 2 } },
+    })
+    expect(decodeMcpServersConfig({ mcpServers: {}, connections: [] })).toEqual({ mcpServers: {} })
+    expect(decodeMcpServersConfig({ mcpServers: {}, connections: 'nope' })).toEqual({ mcpServers: {} })
+  })
+
+  it('按状态给出色调与文案键', () => {
+    expect(summarizeConnection({ state: 'connecting' }))
+      .toEqual({ tone: 'warn', label: 'statusConnecting' })
+    expect(summarizeConnection({ state: 'connected', toolCount: 3 }))
+      .toEqual({ tone: 'ok', label: 'statusConnected', toolCount: 3 })
+    expect(summarizeConnection({
+      state: 'reconnecting',
+      attempt: 2,
+      maxAttempts: 10,
+      lastError: 'ECONNREFUSED',
+    })).toEqual({
+      tone: 'warn',
+      label: 'statusReconnecting',
+      attempt: 2,
+      maxAttempts: 10,
+      error: 'ECONNREFUSED',
+    })
+    expect(summarizeConnection({ state: 'waiting-credentials', lastError: 'no token' }))
+      .toEqual({ tone: 'warn', label: 'statusWaitingCredentials', error: 'no token' })
+    expect(summarizeConnection({ state: 'failed', reason: 'gave-up' }))
+      .toEqual({ tone: 'error', label: 'statusFailed', error: 'gave-up' })
+    expect(summarizeConnection({ state: 'failed', reason: 'gave-up', lastError: 'boom' }))
+      .toEqual({ tone: 'error', label: 'statusFailed', error: 'boom' })
+    expect(summarizeConnection({ state: 'stopped' }))
+      .toEqual({ tone: 'idle', label: 'statusStopped' })
+    expect(summarizeConnection({ state: 'unknown' }))
+      .toEqual({ tone: 'idle', label: 'statusUnknown' })
+  })
+
+  it('停用的条目与缺失的状态都不显示徽标', () => {
+    expect(summarizeConnection({ state: 'disabled' })).toBeUndefined()
+    expect(summarizeConnection(undefined)).toBeUndefined()
+  })
+})
+
+describe('动作令牌', () => {
+  it('从设置段读出 Host 发布的一次性令牌', () => {
+    expect(decodeMcpServersConfig({ mcpServers: {}, actionToken: 'secret' }))
+      .toEqual({ mcpServers: {}, actionToken: 'secret' })
+    expect(decodeMcpServersConfig({ mcpServers: {}, actionToken: 42 })).toEqual({ mcpServers: {} })
+    expect(decodeMcpServersConfig({ mcpServers: {} })).toEqual({ mcpServers: {} })
   })
 })
