@@ -1,5 +1,5 @@
 {
-  "name": "dsh-mcp-servers",
+  "name": "@mosaicaccount/dsh-mcp-rack",
   "version": "0.3.0",
   "description": "Mount external Model Context Protocol servers in DeepSeek Harness from a cordis.yml row or mcp.json, with an MCP page and live connection status in the settings panel of the official web and desktop profiles",
   "type": "module",

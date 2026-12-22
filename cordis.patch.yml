@@ -1,7 +1,7 @@
-# dsh-mcp-servers 的 bundle patch。
+# @mosaicaccount/dsh-mcp-rack 的 bundle patch。
 #
 # 正是这个文件让本包可以"装上即生效"：凡是在 dsh.profile.bundles 里列出
-# dsh-mcp-servers 的 profile 都会应用这一层，而
+# @mosaicaccount/dsh-mcp-rack 的 profile 都会应用这一层，而
 # `dsh plugin --profile <name> add <spec>` 会在安装后自动把本包追加进那个列表——因为
 # manifest 里声明了 dsh.bundle.patch。
 #
@@ -20,4 +20,4 @@
 
 - insert:
     - id: mcp-servers
-      name: 'dsh-mcp-servers'
+      name: '@mosaicaccount/dsh-mcp-rack'

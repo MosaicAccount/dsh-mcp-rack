@@ -7,7 +7,7 @@
  * 该条目的表单；唯一可写层是 volatile 的 `mcpServers`。Host 是否接受一次写入，仍以
  * 写后快照里那一层的实际内容为准。
  *
- * @module dsh-mcp-servers/client
+ * @module @mosaicaccount/dsh-mcp-rack/client
  */
 
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'

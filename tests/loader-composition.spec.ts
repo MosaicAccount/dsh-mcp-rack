@@ -22,7 +22,7 @@ import type { ComposedServers, McpConnectionView } from '../src/servers.ts'
 import { ACTION_PATH } from '../src/actions.ts'
 import { fakeRequest, fakeResponse } from './support/http-stub.ts'
 
-const PLUGIN = 'dsh-mcp-servers'
+const PLUGIN = '@mosaicaccount/dsh-mcp-rack'
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 
 /** 收集到的一条日志：Loader 与插件都通过同一个 logger 服务报告。 */
@@ -38,7 +38,7 @@ let context: Context | undefined
 // 插件还会读取 <harness home>/mcp.json，所以这里必须把 DSH_HOME 指到一个空目录：
 // 否则跑测试的这台机器上真实的用户配置会混进组合结果，断言随环境而变。
 beforeEach(async () => {
-  home = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-home-'))
+  home = await mkdtemp(join(tmpdir(), 'dsh-mcp-rack-home-'))
   vi.stubEnv('DSH_HOME', home)
 })
 
@@ -210,7 +210,7 @@ async function loadComposition(
   statuses: Map<string, FakeStatusCell>
   logs: CapturedLog[]
 }> {
-  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-'))
+  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-rack-'))
   const configPath = join(root, 'cordis.yml')
   await writeFile(configPath, composition)
   const mounted: unknown[] = []

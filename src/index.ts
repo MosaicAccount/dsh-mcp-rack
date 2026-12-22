@@ -36,7 +36,7 @@
  * 子插件都是运行时创建的，而 `Loader.write()` 是空操作，所以本插件创建的任何内容都
  * 不可能被写回组合文件；插件卸载时 Cordis 会连同它创建过的每一个子插件一起拆掉。
  *
- * @module dsh-mcp-servers
+ * @module @mosaicaccount/dsh-mcp-rack
  */
 
 import { randomBytes } from 'node:crypto'

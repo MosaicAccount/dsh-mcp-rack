@@ -41,7 +41,7 @@ let context: Context | undefined
 
 beforeEach(async () => {
   // 空的 harness home，确保插件读不到任何真实的 `mcp.json`。
-  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-home-'))
+  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-rack-home-'))
   vi.stubEnv('DSH_HOME', root)
 })
 

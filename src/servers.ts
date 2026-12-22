@@ -2,7 +2,7 @@
  * 存储态的服务定义：单条定义与一层服务清单的 schema、挂载前必须通过的检查、被投影成
  * 的 bridge 配置，以及作为基础层的 `mcp.json` 文件。
  *
- * @module dsh-mcp-servers
+ * @module @mosaicaccount/dsh-mcp-rack
  */
 
 import { readFileSync } from 'node:fs'

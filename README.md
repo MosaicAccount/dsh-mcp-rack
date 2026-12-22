@@ -1,4 +1,4 @@
-# dsh-mcp-servers
+# @mosaicaccount/dsh-mcp-rack
 
 给 DeepSeek Harness 挂外部 [Model Context Protocol](https://modelcontextprotocol.io) 服务：一份清单管多台服务，装完在 **设置 → MCP** 里增删改，工具以 `mcp__<服务名>__<工具名>` 出现在模型工具表里，和原生工具平级。
 
@@ -54,16 +54,16 @@
 
 ## 通过 GitHub 安装
 
-仓库：`github:MosaicAccount/dsh-mcp-servers`
+仓库：`github:MosaicAccount/dsh-mcp-rack`
 
 ```sh
-dsh plugin --profile web add github:MosaicAccount/dsh-mcp-servers
-dsh plugin --profile desktop add github:MosaicAccount/dsh-mcp-servers
+dsh plugin --profile web add github:MosaicAccount/dsh-mcp-rack
+dsh plugin --profile desktop add github:MosaicAccount/dsh-mcp-rack
 ```
 
 `dsh` 不在 PATH 里时用应用自带的 CLI：
 `"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"`。
-不想退出 Desktop 时，也可以用它自己的 **设置 → 插件 → 安装**，地址栏填同一个 `github:MosaicAccount/dsh-mcp-servers`。
+不想退出 Desktop 时，也可以用它自己的 **设置 → 插件 → 安装**，地址栏填同一个 `github:MosaicAccount/dsh-mcp-rack`。
 
 两个注意点：
 
@@ -72,7 +72,7 @@ dsh plugin --profile desktop add github:MosaicAccount/dsh-mcp-servers
    ```yaml
    # <harness home>/profiles/<web|desktop>/pnpm-workspace.yaml
    allowBuilds:
-     "dsh-mcp-servers@https://codeload.github.com/MosaicAccount/dsh-mcp-servers/tar.gz/<commit>": true
+     "@mosaicaccount/dsh-mcp-rack@https://codeload.github.com/MosaicAccount/dsh-mcp-rack/tar.gz/<commit>": true
    ```
 
    键里带具体提交（pnpm 把批准固定到那次提交），所以**直接复制 pnpm 打印的那一行**最省事；更新到新提交时，若要跑新提交的构建脚本，需要按同样方式再加一行。也可以安装失败后，在 **设置 → 插件** 里点“允许这些脚本并重试”。
@@ -84,21 +84,21 @@ dsh plugin --profile desktop add github:MosaicAccount/dsh-mcp-servers
 ## 更新
 
 ```sh
-dsh plugin --profile web update dsh-mcp-servers
-dsh plugin --profile desktop update dsh-mcp-servers
+dsh plugin --profile web update @mosaicaccount/dsh-mcp-rack
+dsh plugin --profile desktop update @mosaicaccount/dsh-mcp-rack
 ```
 
 或者重新执行一次安装命令再重启。要把版本钉在某个分支或提交上，把地址写成
-`github:MosaicAccount/dsh-mcp-servers#<branch|commit>`（例如默认分支还没合并这次改动时，
-用 `github:MosaicAccount/dsh-mcp-servers#fix/malformed-config-bricks-boot`）。
+`github:MosaicAccount/dsh-mcp-rack#<branch|commit>`（例如默认分支还没合并这次改动时，
+用 `github:MosaicAccount/dsh-mcp-rack#fix/malformed-config-bricks-boot`）。
 
 更新后重启对应实例（Web 实例或 Desktop）生效。
 
 ## 卸载
 
 ```sh
-dsh plugin --profile web remove dsh-mcp-servers
-dsh plugin --profile desktop remove dsh-mcp-servers
+dsh plugin --profile web remove @mosaicaccount/dsh-mcp-rack
+dsh plugin --profile desktop remove @mosaicaccount/dsh-mcp-rack
 ```
 
 Desktop 用 CLI 前同样要先完全退出应用（或直接用应用内插件管理器卸载）。卸载会移除插件行和它创建的服务实例；已经写进 profile 补丁的 `mcpServers` 配置会保留，需要彻底清理就手动删掉那一段。

@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest'
 import { MCP_SERVERS_NAMESPACE } from '../src/client/servers.ts'
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url))
-const PACKAGE_NAME = 'dsh-mcp-servers'
+const PACKAGE_NAME = '@mosaicaccount/dsh-mcp-rack'
 
 /** 从本包自己的 YAML 里取出 insert 行的 id 与 name。 */
 function readInsertedRow(path: string): { id: string; name: string } {

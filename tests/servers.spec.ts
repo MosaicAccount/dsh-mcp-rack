@@ -31,7 +31,7 @@ afterEach(async () => {
 
 /** 在一个全新的临时目录里写入一份 JSON 文档。 */
 async function writeJson(contents: string): Promise<string> {
-  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-'))
+  root = await mkdtemp(join(tmpdir(), 'dsh-mcp-rack-'))
   const path = join(root, 'mcp.json')
   await writeFile(path, contents)
   return path
@@ -235,7 +235,7 @@ describe('readConfigFile', () => {
   })
 
   it('文件不存在时不贡献任何服务，也不算问题', () => {
-    expect(readConfigFile(join(tmpdir(), 'dsh-mcp-servers-absent-dir', 'mcp.json')))
+    expect(readConfigFile(join(tmpdir(), 'dsh-mcp-rack-absent-dir', 'mcp.json')))
       .toEqual({ servers: {}, problems: [] })
   })
 
@@ -273,7 +273,7 @@ describe('readConfigFile', () => {
   })
 
   it('路径根本读不了时报告问题而不是抛错', async () => {
-    root = await mkdtemp(join(tmpdir(), 'dsh-mcp-servers-'))
+    root = await mkdtemp(join(tmpdir(), 'dsh-mcp-rack-'))
     const result = readConfigFile(root)
     expect(result.servers).toEqual({})
     expect(result.problems[0]).toMatch(/cannot read/)

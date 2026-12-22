@@ -8,7 +8,7 @@
  * 这里只放与 Cordis 无关的纯函数和 HTTP 适配；某个服务在哪一层、怎么删，由 Host 半边
  * 决定后通过 {@link McpActionHandler} 传入。
  *
- * @module dsh-mcp-servers
+ * @module @mosaicaccount/dsh-mcp-rack
  */
 
 import { timingSafeEqual } from 'node:crypto'

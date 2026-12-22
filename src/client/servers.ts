@@ -6,7 +6,7 @@
  * 声明，而不是从 `../types.ts` 导入，是为了让这个浏览器程序不携带 Host 侧类型；
  * 一条定义意味着什么、以及每次写入是否合法，仍以 Host 为准。
  *
- * @module dsh-mcp-servers/client
+ * @module @mosaicaccount/dsh-mcp-rack/client
  */
 
 /** 单个 MCP 服务连接的传输方式。 */

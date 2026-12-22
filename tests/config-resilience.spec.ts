@@ -19,7 +19,7 @@ import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import * as McpServers from '../src/index.ts'
 
-const PLUGIN = 'dsh-mcp-servers'
+const PLUGIN = '@mosaicaccount/dsh-mcp-rack'
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 
 /** 收集到的一条日志：Loader 与插件都通过同一个 logger 服务报告。 */

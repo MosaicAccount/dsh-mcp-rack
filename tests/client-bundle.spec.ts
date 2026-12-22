@@ -28,7 +28,7 @@ describe.skipIf(!existsSync(CLIENT_ENTRY))('构建出的浏览器半边', () => 
       },
     })
 
-    expect(registration?.id).toBe('dsh-mcp-servers')
+    expect(registration?.id).toBe('@mosaicaccount/dsh-mcp-rack')
     const stylesheets = registration?.meta?.().stylesheets ?? {}
     expect(Object.keys(stylesheets)).toEqual(['src/client/McpSection.module.css'])
     expect(stylesheets['src/client/McpSection.module.css']?.text({})).toContain('_section{')

@@ -5,10 +5,10 @@
  * Host 为唯一权威。
  *
  * 0.2.x 里设置命名空间就是本包 Host 半边的 Loader 条目 id，条目 Config schema 即
- * 设置段。没有挂载 `dsh-mcp-servers` 那一行的部署不会提供该命名空间，此时页面根本
+ * 设置段。没有挂载 `@mosaicaccount/dsh-mcp-rack` 那一行的部署不会提供该命名空间，此时页面根本
  * 不注册（`whileServed` 在等它），而不是渲染一个空列表。
  *
- * @module dsh-mcp-servers/client
+ * @module @mosaicaccount/dsh-mcp-rack/client
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 // 纯类型导入：把外壳 SlotMap 里的 'settings.section' 条目合并进来。

@@ -3,7 +3,7 @@
  *
  * 一次 `tsdown` 产出两个产物：
  *
- * - `lib/index.js` —— Cordis Loader 为 `dsh-mcp-servers` 那一行导入的 Node 半边。
+ * - `lib/index.js` —— Cordis Loader 为 `@mosaicaccount/dsh-mcp-rack` 那一行导入的 Node 半边。
  *   纯 ESM，无任何运行时依赖：schemastery 被内联，因此剩下的唯一裸标识符就是
  *   Loader 自己去解析的 bridge 包。
  * - `lib/client.js` —— 浏览器半边，采用 DSH Web 外壳客户端模块系统所服务的那种确切
@@ -14,7 +14,7 @@
  * 浏览器半边所需的一切都被内联；CSS Modules 也在这里编译（一个位于 harness 仓库
  * 之外的包拿不到它的构建插件）。
  *
- * @module dsh-mcp-servers/build
+ * @module @mosaicaccount/dsh-mcp-rack/build
  */
 
 import { readFile } from 'node:fs/promises'
@@ -25,7 +25,7 @@ import { defineConfig } from 'tsdown'
 import type { TsdownPlugin, UserConfig } from 'tsdown'
 
 /** 包名，会写进模块加载交接协议与样式元数据。 */
-const PACKAGE_NAME = 'dsh-mcp-servers'
+const PACKAGE_NAME = '@mosaicaccount/dsh-mcp-rack'
 
 /**
  * DSH Web 外壳已经共享进它那张冻结模块表的标识符。动态插件产物必须把这些保留为

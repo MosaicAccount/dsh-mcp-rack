@@ -13,13 +13,13 @@
 
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { loadProfileDirectory } from '@deepseek-ai/dsh-app-boot'
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url))
-const PACKAGE_NAME = 'dsh-mcp-servers'
+const PACKAGE_NAME = '@mosaicaccount/dsh-mcp-rack'
 const ROW_ID = 'mcp-servers'
 
 let root: string | undefined
@@ -36,11 +36,13 @@ describe.each(['web', 'desktop'])('作为官方 %s profile 的 bundle 被组合'
     await mkdir(join(profileDir, 'node_modules'), { recursive: true })
     // 这正是 `dsh plugin add` 留下的状态：包装在 profile manifest 旁边，并被列入它
     // 的 bundle 栈。
-    await symlink(PACKAGE_ROOT, join(profileDir, 'node_modules', PACKAGE_NAME), 'dir')
+    const packageDir = join(profileDir, 'node_modules', PACKAGE_NAME)
+    await mkdir(join(profileDir, 'node_modules', dirname(PACKAGE_NAME)), { recursive: true })
+    await symlink(PACKAGE_ROOT, packageDir, 'dir')
     await writeFile(join(profileDir, 'package.json'), JSON.stringify({
       name: `dsh-profile-${profileName}`,
       private: true,
-      dependencies: { [PACKAGE_NAME]: 'file:../../../dsh-mcp-servers' },
+      dependencies: { [PACKAGE_NAME]: 'file:../../../dsh-mcp-rack' },
       dsh: { profile: { bundles: [PACKAGE_NAME] } },
     }))
 
@@ -57,9 +59,9 @@ describe.each(['web', 'desktop'])('作为官方 %s profile 的 bundle 被组合'
     // 解析走的是 profile 的 node_modules，因此断言 manifest 声明的那个文件，而不是
     // 符号链接自己那一份路径拼写。0.2.x 起一个 bundle 可以按顺序声明多个补丁文件，
     // 因此这里是列表而不是单个 patchPath。
-    expect(layer?.packageDir).toBe(join(profileDir, 'node_modules', PACKAGE_NAME))
+    expect(layer?.packageDir).toBe(packageDir)
     expect(layer?.patchPaths).toEqual([
-      join(profileDir, 'node_modules', PACKAGE_NAME, 'cordis.patch.yml'),
+      join(packageDir, 'cordis.patch.yml'),
     ])
     expect(layer?.patches).toEqual([
       { insert: [{ id: ROW_ID, name: PACKAGE_NAME }] },

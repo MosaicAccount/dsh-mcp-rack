@@ -5,7 +5,7 @@
  * 未必能从插件所在位置解析到它。优先级与 harness 自身一致：显式配置的路径，其次
  * `$DSH_HOME`，最后 `~/.dsh`。
  *
- * @module dsh-mcp-servers
+ * @module @mosaicaccount/dsh-mcp-rack
  */
 
 import { homedir } from 'node:os'

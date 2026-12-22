@@ -4,7 +4,7 @@
  * 0.2.x 起设置段就是本插件 Loader 条目的 Config schema（命名空间 = 条目 id），
  * 不再是独立的 `mcp-servers` 设置文档；可写层是其中的 `mcpServers` 字典。
  *
- * @module dsh-mcp-servers
+ * @module @mosaicaccount/dsh-mcp-rack
  */
 
 /** 单个 MCP 服务连接的传输方式。 */

@@ -1,4 +1,4 @@
-# 把 dsh-mcp-servers 当作 dsh 补丁层使用的示例。
+# 把 @mosaicaccount/dsh-mcp-rack 当作 dsh 补丁层使用的示例。
 #
 # 一行就够了：Node 半边就是这一行的插件，而 Web 外壳的客户端模块系统会发现同一个包上
 # 的 dsh.client 声明并把它的 lib/client.js 提供给页面，因此设置区块不需要第二个条目。
@@ -20,7 +20,7 @@
 # 凭据的变量移除。
 - insert:
     - id: mcp-servers
-      name: 'dsh-mcp-servers'
+      name: '@mosaicaccount/dsh-mcp-rack'
       config:
         mcpServers:
           github:
