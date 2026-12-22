@@ -9,14 +9,14 @@
  * 3. 本条目 Config 里的 `mcpServers` 层——唯一可从页面写入的层，标记为 volatile，
  *    因此写入会就地热更新而不重挂插件。
  *
- * 随后为每个启用的服务实例化一份 `@deepseek-ai/dsh-mcp-client` 子插件（模块本身仍由
- * Loader 按名字解析）。因此在设置页面里保存会立即生效，既不用改文件也不用重启
- * harness。
+ * 随后通过 `mcpClientHost` 服务为每个启用的服务挂载一份实例（主机由官方
+ * `mcp-manager` 插件提供；本插件不再创建第二份主机）。因此在设置页面里保存会立即
+ * 生效，既不用改文件也不用重启 harness。
  *
- * 插件还把每个服务的**连接状态**投影给设置页面：bridge 的状态单元格
- * （`connectionStatusOf`）变化时写入只读的 `connections` volatile 层，并补发一条
- * `settings/document-updated` 让浏览器重读表单；旧版 bridge 没有状态单元格，就退回
- * 本插件记录的启动结果。
+ * 插件还把每个服务的**连接状态**投影给设置页面：经由 `McpClientHost` 挂载的实例
+ * 自带的连接状态变化时写入只读的 `connections` volatile 层，并补发一条
+ * `settings/document-updated` 让浏览器重读表单；状态句柄出现之前退回本插件记录的
+ * 启动结果。
  *
  * 设置页面上的「测试」与「删除」不写设置表单：它们经一条同源 HTTP 路由到达（见
  * {@link ./actions.ts}），由每次激活随机生成、只出现在设置文档里的令牌校验调用方。
@@ -42,7 +42,7 @@
 import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { Context, Fiber, Plugin, Volatile } from '@deepseek-ai/cordis'
+import type { Context, Fiber, Volatile } from '@deepseek-ai/cordis'
 // 纯类型导入：把下面用到的 `loader` 与 `settings` 两个 Context 合并带进来。
 import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
@@ -115,8 +115,13 @@ export { DSH_HOME_DIR_NAME, DSH_HOME_ENV, resolveDshHome } from './home.ts'
 /** Cordis 插件名，供 Loader 诊断信息使用。 */
 export const name = 'mcp-servers'
 
-/** 必需服务：每个服务的 bridge 行要挂载进去的那棵条目树。 */
-export const inject = ['loader']
+/**
+ * 必需服务：扫描部署行要用的 Loader 树，以及由 `mcp-manager` 提供的 MCP 主机。
+ *
+ * 0.3 起 `McpClientHost` 是唯一的共享服务，重复构造会撞 `mcpClientHost` 服务名，
+ * 因此这里等待官方主机就绪后直接使用它。
+ */
+export const inject = ['loader', 'mcpClientHost']
 
 /**
  * 按服务名解析并实例化的 bridge 包。
@@ -274,24 +279,26 @@ export const Config: z<ConfigInput, Config> = z.object({
   actionToken: z.string().default('').volatile(),
 })
 
-/** 一条已挂载的服务：bridge 子插件的 fiber，以及创建它时使用的确切配置。 */
+/** 一条已挂载的服务：`McpClientHost` 返回的实例，以及创建它时使用的确切配置。 */
 interface Mount {
-  fiber: Fiber
+  instance: McpClientInstance
   config: string
   /**
-   * bridge 启动（首次连接与首次工具同步）的结果。连接状态单元格出现之前，设置页面
-   * 用它兜底；旧版 bridge 则始终用它。
+   * bridge 启动（首次连接与首次工具同步）的结果。连接状态句柄出现之前，设置页面
+   * 用它兜底。
    */
   startup: 'starting' | 'connected' | 'failed'
   /** 启动失败原因，仅在 `startup === 'failed'` 时有值。 */
   error: string | undefined
+  /** bridge 启动完成后交给调用方的连接状态句柄。 */
+  handle: StatusHandle | undefined
 }
 
 /**
- * bridge 暴露的连接状态单元格（`connectionStatusOf()` 的返回值）。
+ * `McpClientHost` 挂载实例的连接状态单元格。
  *
  * 只用最小可读面：状态读取与变化订阅。它是 bridge 的运行期对象，不是本包的依赖，因此
- * 这里按结构收窄，读不到就当作旧版 bridge 处理。
+ * 这里按结构收窄；形状不对时退回启动结果。
  */
 interface StatusHandle {
   /** 当前状态值。 */
@@ -300,11 +307,18 @@ interface StatusHandle {
   onChange: (callback: (next: unknown) => void) => () => void
 }
 
-/** 从 bridge 模块命名空间里拿到的状态读取器。 */
-type StatusProbe = (fiber: unknown) => StatusHandle | undefined
+/** `McpClientHost.mount()` 返回的实例：ready 后给出状态句柄，dispose 停掉服务。 */
+interface McpClientInstance {
+  ready: Promise<unknown>
+  dispose: () => Promise<unknown>
+}
 
-/** bridge 导出的一次性探测函数（`probeServer`）。 */
-type ProbeFunction = (ctx: unknown, config: unknown, options?: unknown) => Promise<unknown>
+/** `@deepseek-ai/dsh-mcp-client` 0.3 的 `McpClientHost` 中本插件用到的面。 */
+interface McpClientHost {
+  validate: (input: unknown, path: readonly string[]) => unknown
+  mount: (config: unknown) => McpClientInstance
+  probe: (config: unknown, options?: unknown) => Promise<unknown>
+}
 
 /** 一条服务定义所在的配置层；手动删除按层选择改哪个文件。 */
 interface ServerOrigin {
@@ -326,86 +340,54 @@ interface ConfigEditorLike {
   ) => Promise<void>
 }
 
-/** 把 bridge 的模块命名空间解析成 Cordis 插件，并按服务实例化。 */
+/** 访问部署里已经存在的 MCP 主机服务。 */
 interface BridgeLoader {
-  /** 解析并缓存 bridge 插件；解析失败会拒绝每一次调用。 */
-  plugin: () => Promise<Plugin>
-  /**
-   * bridge 导出的连接状态读取器；0.2.2 之前的 bridge 没有这个导出，此时解析为
-   * undefined，状态回退到本插件记录的启动结果。
-   */
-  statusProbe: () => Promise<StatusProbe | undefined>
-  /**
-   * bridge 导出的一次性探测函数；0.2.2 之前没有这个导出，手动测试会明确报告不支持。
-   */
-  probe: () => Promise<ProbeFunction | undefined>
+  /** 取得由 `mcp-manager` 创建的共享主机。 */
+  host: () => Promise<McpClientHost>
 }
 
-/**
- * 从 bridge 的模块命名空间里取出连接状态读取器。
- *
- * 导出名与返回形状都按结构判断：这个模块来自部署的解析闭包，版本不受本包控制。
- * @param module - `loader.import()` 拿到的模块命名空间。
- * @returns 收窄后的读取器；旧版 bridge 返回 undefined。
- */
-function statusProbeOf(module: unknown): StatusProbe | undefined {
-  if (typeof module !== 'object' || module === null) return undefined
-  const probe: unknown = Reflect.get(module, 'connectionStatusOf')
-  if (typeof probe !== 'function') return undefined
-  return (fiber) => {
-    try {
-      const handle: unknown = (probe as (value: unknown) => unknown)(fiber)
-      if (typeof handle !== 'object' || handle === null) return undefined
-      const current: unknown = Reflect.get(handle, 'current')
-      const onChange: unknown = Reflect.get(handle, 'onChange')
-      if (typeof current !== 'function' || typeof onChange !== 'function') return undefined
-      return {
-        current: () => (current as () => unknown).call(handle),
-        onChange: callback => (onChange as (listener: unknown) => () => void).call(handle, callback),
-      }
-    } catch {
-      // 状态读取只是展示用的附加信息；读不到不影响服务的挂载与工具。
-      return undefined
+/** 把一个未知对象收窄成连接状态句柄；形状不对时返回 undefined。 */
+function statusHandleOf(value: unknown): StatusHandle | undefined {
+  try {
+    if (typeof value !== 'object' || value === null) return undefined
+    const current: unknown = Reflect.get(value, 'current')
+    const onChange: unknown = Reflect.get(value, 'onChange')
+    if (typeof current !== 'function' || typeof onChange !== 'function') return undefined
+    return {
+      current: () => (current as () => unknown).call(value),
+      onChange: callback => (onChange as (listener: unknown) => () => void).call(value, callback),
     }
+  } catch {
+    // 状态读取只是展示用的附加信息；读不到不影响服务的挂载与工具。
+    return undefined
   }
 }
 
 /**
- * 通过 Loader 自己那套模块解析（profile / installation 的闭包）加载 bridge 模块。
+ * 取得官方 `mcp-manager` 创建的共享 `mcpClientHost` 服务。
  *
- * 这里不 `import '@deepseek-ai/dsh-mcp-client'`：本包发布出去时并不携带 bridge 的
- * 依赖，只有部署的解析闭包才找得到它。
- * @param ctx - 携带 `loader` 服务的上下文。
- * @returns 按需解析并缓存插件对象与状态读取器的加载器。
+ * 0.3 的 `McpClientHost` 构造函数会注册全局的 `mcpClientHost` 服务，自己再 new
+ * 一个会直接撞名、让整个插件激活失败。这里只借用已经存在的那一份：挂载/探测都用它，
+ * 实例的归属仍是官方主机的生命周期。
+ * @param ctx - 已经注入 `mcpClientHost` 服务的上下文。
+ * @returns 共享主机的加载器。
  */
 function bridgeLoader(ctx: Context): BridgeLoader {
-  let module: Promise<unknown> | undefined
-  let plugin: Promise<Plugin> | undefined
-  let status: Promise<StatusProbe | undefined> | undefined
-  let probe: Promise<ProbeFunction | undefined> | undefined
-  const load = (): Promise<unknown> => module ??= ctx.loader.import(MCP_CLIENT_PACKAGE)
   return {
-    plugin: () => plugin ??= load().then(namespace => ctx.loader.unwrapExports(namespace) as Plugin),
-    statusProbe: () => status ??= load().then(statusProbeOf).catch(() => undefined),
-    probe: () => probe ??= load().then(probeFunctionOf).catch(() => undefined),
+    host: async () => {
+      const host: unknown = ctx.get('mcpClientHost')
+      if (typeof host !== 'object' || host === null) {
+        throw new Error('the mcpClientHost service (provided by mcp-manager) is unavailable')
+      }
+      return host as McpClientHost
+    },
   }
 }
 
 /**
- * 从 bridge 的模块命名空间里取出一次性探测函数。
- * @param module - `loader.import()` 拿到的模块命名空间。
- * @returns 收窄后的探测函数；旧版 bridge 返回 undefined。
- */
-function probeFunctionOf(module: unknown): ProbeFunction | undefined {
-  if (typeof module !== 'object' || module === null) return undefined
-  const probe: unknown = Reflect.get(module, 'probeServer')
-  return typeof probe === 'function' ? probe.bind(module) as ProbeFunction : undefined
-}
-
-/**
- * 为每个启用的服务实例化一份 bridge 子插件，更新配置发生变化的实例，移除服务已删除
- * 或已停用的实例。收敛是幂等的：投影出的配置没变的服务会保留正在运行的实例，连同它
- * 已经发现的工具。
+ * 通过 `McpClientHost` 为每个启用的服务挂载一份实例，更新配置发生变化的实例，移除
+ * 服务已删除或已停用的实例。收敛是幂等的：投影出的配置没变的服务会保留正在运行的
+ * 实例，连同它已经发现的工具。
  *
  * 子插件不进入 Loader 树，因此 bridge 的启动（它会等到首次 MCP 连接完成）不会进入
  * 配置写入所等待的 `loader.await()`。
@@ -414,7 +396,7 @@ function probeFunctionOf(module: unknown): ProbeFunction | undefined {
  * @param servers - 要收敛到的服务清单。
  * @param report - 记录一次失败；同一条原因只会被记录一次。
  * @param bridge - bridge 的解析器；默认按本上下文懒加载一份。
- * @param changed - 实例集合或启动结果变化后的通知；用于刷新连接状态投影。
+ * @param changed - 实例集合或状态句柄变化后的通知；用于刷新连接状态投影。
  */
 export async function reconcile(
   ctx: Context,
@@ -431,37 +413,51 @@ export async function reconcile(
   for (const [serverName, mount] of [...mounted]) {
     if (desired.has(serverName)) continue
     mounted.delete(serverName)
-    await mount.fiber.dispose()
+    await mount.instance.dispose()
   }
 
+  let host: McpClientHost | undefined
   for (const [serverName, definition] of desired) {
-    const config = toMcpClientConfig(serverName, definition)
+    try {
+      host ??= await bridge.host()
+    } catch (error: unknown) {
+      // 主机服务缺席是部署问题，不是这一条服务的问题：报告后不再重试同一批服务。
+      report(`mcp-servers: cannot access the MCP host: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    let config: unknown
+    try {
+      config = host.validate(toMcpClientConfig(serverName, definition), ['mcpServers', serverName])
+    } catch (error: unknown) {
+      report(`mcp-servers: server "${serverName}" has an invalid configuration: ${error instanceof Error ? error.message : String(error)}`)
+      continue
+    }
     const serialized = JSON.stringify(config)
     const existing = mounted.get(serverName)
     if (existing !== undefined) {
       if (existing.config === serialized) continue
       // 改配置只会重启这一份子插件；没变化的服务继续运行。
       mounted.delete(serverName)
-      await existing.fiber.dispose()
+      await existing.instance.dispose()
     }
-    let plugin: Plugin
+    let instance: McpClientInstance
     try {
-      plugin = await bridge.plugin()
+      instance = host.mount(config)
     } catch (error: unknown) {
-      // bridge 解析不到是部署问题，不是这一条服务的问题：报告后不再重试同一批服务。
-      report(`mcp-servers: cannot load ${MCP_CLIENT_PACKAGE}: ${error instanceof Error ? error.message : String(error)}`)
-      return
+      report(`mcp-servers: server "${serverName}" failed to start: ${error instanceof Error ? error.message : String(error)}`)
+      continue
     }
-    const fiber = ctx.plugin(plugin, config)
-    const mount: Mount = { fiber, config: serialized, startup: 'starting', error: undefined }
+    const mount: Mount = { instance, config: serialized, startup: 'starting', error: undefined, handle: undefined }
     mounted.set(serverName, mount)
-    // 子插件的 apply 可能失败（例如 serverName 撞车）。Cordis 会记录 fiber 状态，
-    // 这里只把失败带进同一条去重报告通道；启动的快慢完全不影响本插件。启动结果同时
-    // 是连接状态投影的兜底：旧版 bridge 没有状态单元格，页面看到的就是它。
-    void Promise.resolve(fiber).then(() => {
+    // 启动可能失败（例如 serverName 撞车）。这里只把失败带进同一条去重报告通道；
+    // 启动的快慢完全不影响本插件。状态句柄出现之前，启动结果就是连接状态投影的兜底。
+    void instance.ready.then((value) => {
+      if (mounted.get(serverName) !== mount) return
+      mount.handle = statusHandleOf(value)
       mount.startup = 'connected'
       changed()
     }, (error: unknown) => {
+      if (mounted.get(serverName) !== mount) return
       mount.startup = 'failed'
       mount.error = error instanceof Error ? error.message : String(error)
       report(`mcp-servers: server "${serverName}" failed to start: ${mount.error}`)
@@ -519,13 +515,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   // ---- 连接状态投影 ----
   //
-  // bridge 为每个服务实例维护一个连接状态单元格，`connectionStatusOf(fiber)` 暴露出
-  // 它。读取器从部署里那份 bridge 模块取：本包不 import 它，旧版 bridge 没有这个导出
-  // 时返回 undefined，状态就退回本插件记录的启动结果。
-  let probe: StatusProbe | undefined
-  /** 是否已经问过 bridge 要状态读取器；旧版 bridge 给出的是 undefined。 */
-  let probed = false
-  let probing = false
+  // `McpClientHost.mount()` 返回的实例在 ready 后给出连接状态单元格。这里订阅它，
+  // 变化时重新计算只读投影；句柄出现之前退回本插件记录的启动结果。
   let disposed = false
   let scheduled = false
   let announceTimer: ReturnType<typeof setTimeout> | undefined
@@ -534,19 +525,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   let lastConnections = ''
   /** 当前已订阅的状态单元格，按服务名索引。 */
   const subscriptions = new Map<string, { handle: StatusHandle; off: () => void }>()
-  /** 已经挂过"启动完成后再刷新"钩子的部署行 fiber，按服务名索引。 */
-  const deploymentWatched = new Map<string, Fiber>()
-
-  const ensureProbe = (): void => {
-    if (probed || probing) return
-    probing = true
-    void bridge.statusProbe().then((resolved) => {
-      probing = false
-      probed = true
-      probe = resolved
-      scheduleConnections()
-    }, () => { probing = false; probed = true })
-  }
 
   /**
    * 告诉浏览器：本条目设置表单里的值变了。
@@ -572,7 +550,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }, 250)
   }
 
-  /** bridge 启动结果的兜底投影；旧版 bridge 上这就是页面能看到的全部状态。 */
+  /** bridge 启动结果的兜底投影；状态句柄出现之前它兜底。 */
   const fallbackView = (mount: Mount): McpConnectionView => {
     switch (mount.startup) {
       case 'connected':
@@ -595,41 +573,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   /**
    * 汇总当前连接状态，并让订阅跟着活实例走。
    *
-   * 本插件挂载的服务总有一份兜底状态；部署行由 Loader 启动，没有兜底可给，读不到状态
-   * 单元格就不展示（宁可不显示，也不猜）。
+   * 本插件挂载的服务总有一份兜底状态；部署里直接写的 bridge 行由 Loader 启动，公开的
+   * `McpClientHost` API 读不到它们的连接状态，就不展示（宁可不显示，也不猜）。
    */
   const collectConnections = (): Record<string, McpConnectionView> => {
-    const deployment = scanDeployment(ctx)
-    if (mounted.size > 0 || deployment.fibers.size > 0) ensureProbe()
     const views: Record<string, McpConnectionView> = {}
     const live = new Map<string, StatusHandle>()
 
-    const read = (name: string, fiber: unknown, fallback: McpConnectionView | undefined): void => {
-      const handle = probe?.(fiber)
+    for (const [name, mount] of mounted) {
+      const handle = mount.handle
       if (handle !== undefined) {
         const view = connectionViewOf(handle.current())
         if (view !== undefined) {
           views[name] = view
           live.set(name, handle)
-          return
+          continue
         }
       }
-      if (fallback !== undefined) views[name] = fallback
-    }
-
-    for (const [name, mount] of mounted) read(name, mount.fiber, fallbackView(mount))
-    for (const [name, fiber] of deployment.fibers) {
-      if (Object.hasOwn(views, name)) continue
-      read(name, fiber, undefined)
-      // 部署行的状态单元格要等 bridge 启动完成才注册。行还没 settle 时先挂一个钩子，
-      // 等它启动完再刷新一次，否则这份状态要等到下一次配置变化才会出现。
-      if (deploymentWatched.get(name) !== fiber) {
-        deploymentWatched.set(name, fiber)
-        void Promise.resolve(fiber).then(() => { scheduleConnections() }, () => { scheduleConnections() })
-      }
-    }
-    for (const name of [...deploymentWatched.keys()]) {
-      if (!deployment.fibers.has(name)) deploymentWatched.delete(name)
+      views[name] = fallbackView(mount)
     }
 
     // 句柄变了（服务重启、热更新）就换一份订阅；实例消失就退订。
@@ -735,7 +696,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const pending = [...mounted.values()].reverse()
     mounted.clear()
     return (async () => {
-      for (const mount of pending) await mount.fiber.dispose()
+      for (const mount of pending) await mount.instance.dispose()
     })()
   }, 'mcp-servers: bridge plugins')
 
@@ -827,18 +788,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (origin.definition === undefined) {
       return { ok: false, stage: 'connect', message: 'the stored configuration cannot be read' }
     }
-    const probe = await bridge.probe()
-    if (probe === undefined) {
-      return {
-        ok: false,
-        stage: 'connect',
-        message: `manual tests need ${MCP_CLIENT_PACKAGE} 0.2.2 or newer`,
-      }
-    }
     try {
-      // 直接调用 bridge 绕过了它的 Config schema，`closeTimeoutMs` 在这里补上默认值。
-      const probeConfig = { ...toMcpClientConfig(name, origin.definition), closeTimeoutMs: 5000 }
-      return probeResultOf(await probe(ctx, probeConfig, { timeoutMs: 20_000 }))
+      const host = await bridge.host()
+      const probeConfig = host.validate(toMcpClientConfig(name, origin.definition), ['mcpServers', name])
+      return probeResultOf(await host.probe(probeConfig, { timeoutMs: 20_000 }))
     } catch (error: unknown) {
       return { ok: false, stage: 'connect', message: error instanceof Error ? error.message : String(error) }
     }

@@ -90,11 +90,36 @@ async function boot(
   const configPath = join(configDir, 'cordis.yml')
   await writeFile(configPath, [`- name: '${PLUGIN}'`, configRows].join('\n'))
   const mounted: unknown[] = []
-  // bridge 现在是子插件而不是 Loader 行：记录 apply 的那份上下文，用来断言"未改动的
-  // 服务没有被重挂"。
+  // 记录 host.mount() 收到的配置，用来断言"未改动的服务没有被重挂"。
   const instances: Array<{ config: { serverName: string }; disposed: boolean }> = []
+  class FakeHost {
+    validate(input: unknown): unknown {
+      return input
+    }
+
+    mount(config: unknown): { ready: Promise<unknown>; dispose: () => Promise<unknown> } {
+      mounted.push(config)
+      const instance = { config: config as { serverName: string }, disposed: false }
+      instances.push(instance)
+      return {
+        ready: Promise.resolve(undefined),
+        dispose: async () => { instance.disposed = true },
+      }
+    }
+
+    probe(): Promise<unknown> {
+      return Promise.resolve({ ok: false, stage: 'connect', message: 'probe is unavailable in this test' })
+    }
+  }
   const bridge = {
     name: 'mcp-client',
+    // 真机上再 new 一个主机会撞 mcpClientHost 服务名；插件必须用已经提供的那一份。
+    McpClientHost: class {
+      constructor() {
+        throw new Error('the plugin must use the provided mcpClientHost service')
+      }
+    },
+    // 测试不直接放部署行；保留 apply 让替身具备和真实模块相同的导出面。
     apply: (bridgeCtx: Context, pluginConfig: unknown) => {
       mounted.push(pluginConfig)
       const instance = { config: pluginConfig as { serverName: string }, disposed: false }
@@ -104,6 +129,7 @@ async function boot(
   }
   context = new Context()
   context.baseUrl = pathToFileURL(configDir).href + '/'
+  context.provide('mcpClientHost', new FakeHost())
   // 先装日志出口再挂插件，才能连激活期的报告一起看到。
   const logs: CapturedLog[] = []
   context.logger.exporter({

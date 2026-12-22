@@ -72,8 +72,8 @@ interface BridgeInstance {
 }
 
 /**
- * bridge 替身的一份连接状态单元格，形状与真实 bridge 的 `connectionStatusOf()`
- * 返回值一致：可读当前值、订阅变化，并记录订阅者数量供测试等待。
+ * bridge 替身的一份连接状态单元格，形状与真实 `McpClientHost` 交出的状态句柄一致：
+ * 可读当前值、订阅变化，并记录订阅者数量供测试等待。
  */
 class FakeStatusCell {
   private value: unknown
@@ -196,9 +196,12 @@ async function loadComposition(
   composition: string,
   mountExtra?: (ctx: Context) => Promise<void>,
   options: {
-    status?: boolean
-    /** bridge 替身导出的 `probeServer`；不提供时像旧版 bridge 一样没有这个导出。 */
-    probe?: (ctx: unknown, config: unknown, options?: unknown) => Promise<unknown>
+    /** `McpClientHost.probe()` 的替身。 */
+    probe?: (config: unknown, options?: unknown) => Promise<unknown>
+    /** `McpClientHost.mount()` 返回的 `ready`；默认解析为状态单元格。 */
+    ready?: (cell: FakeStatusCell) => Promise<unknown>
+    /** `McpClientHost.validate()` 的替身；默认原样返回输入。 */
+    validate?: (input: unknown, path: readonly string[]) => unknown
   } = {},
 ): Promise<{
   ctx: Context
@@ -213,16 +216,51 @@ async function loadComposition(
   const mounted: unknown[] = []
   const instances: BridgeInstance[] = []
   const statuses = new Map<string, FakeStatusCell>()
-  const cells = new WeakMap<object, FakeStatusCell>()
+  class FakeHost {
+    validate(input: unknown, path: readonly string[]): unknown {
+      return options.validate?.(input, path) ?? input
+    }
+
+    mount(config: unknown): { ready: Promise<unknown>; dispose: () => Promise<unknown> } {
+      mounted.push(config)
+      const instance: BridgeInstance = { config: config as { serverName: string }, disposed: false }
+      instances.push(instance)
+      const cell = new FakeStatusCell({ state: 'connecting', attempt: 0 })
+      statuses.set(instance.config.serverName, cell)
+      return {
+        ready: options.ready === undefined
+          ? Promise.resolve(cell)
+          : Promise.resolve().then(() => options.ready!(cell)),
+        dispose: async () => {
+          if (instance.disposed) return
+          instance.disposed = true
+          statuses.delete(instance.config.serverName)
+        },
+      }
+    }
+
+    probe(config: unknown, probeOptions?: unknown): Promise<unknown> {
+      if (options.probe === undefined) {
+        return Promise.resolve({ ok: false, stage: 'connect', message: 'probe is unavailable in this test' })
+      }
+      return options.probe(config, probeOptions)
+    }
+  }
   const bridge: Record<string, unknown> = {
     name: 'mcp-client',
+    // 插件必须复用已经提供的 mcpClientHost 服务。真机上再 new 一个会撞服务名，
+    // 所以故意让构造失败，防止以后又改回从 bridge 模块创建主机。
+    McpClientHost: class {
+      constructor() {
+        throw new Error('the plugin must use the provided mcpClientHost service')
+      }
+    },
+    // 部署里直接写出的 mcp-client 行仍由 Loader 调 apply() 启动。
     apply: (bridgeCtx: Context, pluginConfig: unknown) => {
       mounted.push(pluginConfig)
       const instance: BridgeInstance = { config: pluginConfig as { serverName: string }, disposed: false }
       instances.push(instance)
-      // 单元格挂在 fiber 上，和真实 bridge 一样按 fiber 读取。
       const cell = new FakeStatusCell({ state: 'connecting', attempt: 0 })
-      cells.set(bridgeCtx.fiber, cell)
       statuses.set(instance.config.serverName, cell)
       bridgeCtx.effect(() => () => {
         instance.disposed = true
@@ -230,16 +268,9 @@ async function loadComposition(
       })
     },
   }
-  if (options.status !== false) {
-    // 0.2.2 起 bridge 导出它；旧版 bridge 没有这个导出，插件会退回启动结果。
-    bridge.connectionStatusOf = (value: unknown) => {
-      const fiber = (value as { ctx?: { fiber?: object } } | undefined)?.ctx?.fiber
-      return fiber === undefined ? undefined : cells.get(fiber)
-    }
-  }
-  if (options.probe !== undefined) bridge.probeServer = options.probe
   context = new Context()
   context.baseUrl = pathToFileURL(root).href + '/'
+  context.provide('mcpClientHost', new FakeHost())
   // 先装日志出口再挂插件，才能连激活期的报告一起看到。
   const logs: CapturedLog[] = []
   context.logger.exporter({
@@ -636,8 +667,8 @@ describe('连接状态投影', () => {
     })
   })
 
-  it('bridge 没有状态读取器时退回启动结果', async () => {
-    const { ctx } = await loadComposition(COMPOSITION, undefined, { status: false })
+  it('状态句柄不可用时退回启动结果', async () => {
+    const { ctx } = await loadComposition(COMPOSITION, undefined, { ready: async () => undefined })
 
     await until(() => connections(ctx).alpha?.state === 'connected')
     expect(connections(ctx).alpha).toEqual({ state: 'connected' })
@@ -670,8 +701,8 @@ describe('连接状态投影', () => {
     expect(events[0]?.[1]).toBeGreaterThan(0)
   })
 
-  it('部署插入的 bridge 行也带连接状态', async () => {
-    const { ctx, statuses } = await loadComposition([
+  it('部署插入的 bridge 行不由本插件猜连接状态', async () => {
+    const { ctx } = await loadComposition([
       `- name: '${MCP_CLIENT}'`,
       '  config:',
       '    serverName: showdoc',
@@ -685,11 +716,8 @@ describe('连接状态投影', () => {
       '',
     ].join('\n'))
 
-    await until(() => statuses.get('showdoc') !== undefined && statuses.get('showdoc')!.watchers === 1)
-    statuses.get('showdoc')!.update({ state: 'connected', toolCount: 5, connectedAt: 1700000000000 })
-    await until(() => connections(ctx).showdoc?.state === 'connected')
-
-    expect(connections(ctx).showdoc).toMatchObject({ state: 'connected', toolCount: 5 })
+    await until(() => connections(ctx).alpha?.state === 'connecting')
+    expect(connections(ctx).showdoc).toBeUndefined()
   })
 })
 
@@ -703,6 +731,7 @@ describe('手动操作路由', () => {
       durationMs: 12,
       closeConfirmed: true,
     }))
+    const validate = vi.fn((input: unknown) => ({ ...(input as Record<string, unknown>), closeTimeoutMs: 5000 }))
     const { ctx } = await loadComposition([
       '- id: showdoc',
       `  name: '${MCP_CLIENT}'`,
@@ -718,7 +747,7 @@ describe('手动操作路由', () => {
       '',
     ].join('\n'), async (loaderCtx) => {
       await loaderCtx.plugin(FakeWebServer)
-    }, { probe })
+    }, { probe, validate })
 
     await until(() => (ctx.get('webServer') as FakeWebServer).routes.has(ACTION_PATH))
     const { res, read } = fakeResponse()
@@ -743,13 +772,19 @@ describe('手动操作路由', () => {
       },
     })
     expect(probe).toHaveBeenCalledTimes(1)
-    // 探测用的是那一行自己的传输配置，并补上 bridge 直接调用时缺失的清理预算。
-    expect(probe.mock.calls[0]?.[1]).toMatchObject({
+    // 探测先经 host.validate 补全配置，再用那份配置调用 host.probe。
+    expect(validate).toHaveBeenCalledWith(expect.objectContaining({
+      serverName: 'showdoc',
+      transport: 'streamable-http',
+      url: 'https://showdoc.invalid/mcp',
+    }), ['mcpServers', 'showdoc'])
+    expect(probe.mock.calls[0]?.[0]).toMatchObject({
       serverName: 'showdoc',
       transport: 'streamable-http',
       url: 'https://showdoc.invalid/mcp',
       closeTimeoutMs: 5000,
     })
+    expect(probe.mock.calls[0]?.[1]).toEqual({ timeoutMs: 20_000 })
   })
 
   it('令牌不对时拒绝请求，也不触发探测', async () => {

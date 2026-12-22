@@ -3,8 +3,9 @@
  *
  * 这里钉住两个事实，都是针对构建出的 `lib/` 产物而言：
  *
- * 1. 用 file URL 指名本包的配置行，能在纯 Cordis 应用下激活——本包不携带任何自己的
- *    运行期依赖，因此 Node 半边要跑起来不需要再装别的东西。
+ * 1. 用 file URL 指名本包的配置行，能在提供 `mcpClientHost` 的纯 Cordis 应用下激活——
+ *    本包不携带任何自己的运行期依赖，因此 Node 半边要跑起来不需要再装别的东西
+ *    （正式环境里的 `mcpClientHost` 由官方 `mcp-manager` 提供）。
  * 2. 发布出去的 manifest 是一份完整的 `dsh.client` 声明 + 明确的 DSH 版本范围，
  *    因此把包装进自己解析闭包的部署，能从同一行里拿到被服务出来的浏览器半边。
  *
@@ -53,7 +54,7 @@ afterEach(async () => {
 })
 
 describe.skipIf(!built)('从本仓库之外安装使用', () => {
-  it('用 file URL 指名的配置行即可激活，无需安装其他任何东西', async () => {
+  it('用 file URL 指名的配置行即可激活，无需安装其他任何包', async () => {
     const configPath = join(root!, 'cordis.yml')
     await writeFile(configPath, [
       `- name: '${pathToFileURL(HOST_ENTRY).href}'`,
@@ -67,6 +68,13 @@ describe.skipIf(!built)('从本仓库之外安装使用', () => {
 
     context = new Context()
     context.baseUrl = pathToFileURL(root!).href + '/'
+    // 正式环境里这份服务由官方 mcp-manager 提供；这里只有一个停用的服务，给一份
+    // 最小替身即可满足注入，不需要安装 mcp-manager 或 mcp-client 包。
+    context.provide('mcpClientHost', {
+      validate: (input: unknown) => input,
+      mount: () => { throw new Error('no server should be mounted') },
+      probe: async () => { throw new Error('no server should be probed') },
+    })
     await context.plugin(Loader)
     context.loader.builtins.include = Include
     await context.loader.create({
