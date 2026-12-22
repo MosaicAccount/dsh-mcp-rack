@@ -844,16 +844,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       }
     }
 
-    // 有 HMR 时文件监听会重载组合；没有时直接从运行时树移除，避免必须重启才停。
-    const live = ctx.get('hmr') !== undefined
-    if (!live) {
-      try {
-        entry.parent.remove(entry.options.id)
-      } catch {
-        // 行已经不在树里（并发重载）时不需要再做什么。
-      }
+    // 文件监听的重载是异步的，期间页面拿到的还是含这一行的旧投影。直接从当前组合树
+    // 移除并刷新投影，设置页才能立刻撤下已删除的行；之后即使 HMR 再重载，也会以已经
+    // 改写的补丁文件为准，不会把这一行带回来。
+    try {
+      entry.parent.remove(entry.options.id)
+    } catch {
+      // 行已经不在树里（并发重载）时不需要再做什么。
     }
-    return { ok: true, restart: !live }
+    publishComposed()
+    scheduleConnections()
+    return { ok: true, restart: false }
   }
 
   /** 删除 `mcp.json` 里的一条服务。 */

@@ -867,8 +867,10 @@ describe('手动操作路由', () => {
 
     expect(read()).toEqual({
       status: 200,
-      body: { ok: true, action: 'delete', removal: { ok: true, restart: true } },
+      body: { ok: true, action: 'delete', removal: { ok: true, restart: false } },
     })
+    // 只读投影必须同步撤下这一行；否则设置页会一直显示已经删除的服务。
+    expect(Object.hasOwn(composedServers(ctx).deployment, 'showdoc')).toBe(false)
     const text = await readFile(patchPath, 'utf8')
     expect(text).not.toContain('showdoc')
     expect(text).toContain('# 手写补丁层')
@@ -938,8 +940,9 @@ describe('手动操作路由', () => {
 
     expect(read()).toEqual({
       status: 200,
-      body: { ok: true, action: 'delete', removal: { ok: true, restart: true } },
+      body: { ok: true, action: 'delete', removal: { ok: true, restart: false } },
     })
+    expect(Object.hasOwn(composedServers(ctx).deployment, 'codegraph')).toBe(false)
     const text = await readFile(homePatch, 'utf8')
     expect(text).not.toContain('codegraph')
     expect(text).toContain('# home 层补丁')
