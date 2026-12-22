@@ -29,11 +29,11 @@ const built = existsSync(HOST_ENTRY)
  * 本插件声明支持的 DSH 版本范围。
  *
  * 这是一个**字面契约**，不是可以随手放大的写法：范围的两端都必须是我们真的验证过的
- * 版本。下限 0.2.1-rc.3 是官方 Desktop/Web 当前安装的运行时；上限 0.3.0 之前的下一个
- * 破坏性大版本。0.1.x 的 `settings.installSection` 模型已经被 DSH 移除，本插件不再
- * 兼容那一代。
+ * 版本。下限 0.3.0-rc.4 是本次验证过的官方 Desktop/Web 运行时；上限 0.4.0 之前的下一个
+ * 破坏性大版本。0.2.x 的旧客户端模块与设置模型已经被 DSH 0.3 替换，本插件不再兼容
+ * 那一代。
  */
-const DSH_RANGE = '>=0.2.1-rc.3 <0.3.0'
+const DSH_RANGE = '>=0.3.0-rc.4 <0.4.0'
 
 let root: string | undefined
 let context: Context | undefined
@@ -125,7 +125,7 @@ describe('发布出去的 manifest 契约', () => {
     expect(manifest.engines?.dsh).toBe(DSH_RANGE)
     // 范围里的版本号必须是具体版本，而不是 `*` 或空串：一个空范围会让
     // evaluatePluginCompatibility 把插件判成不兼容。
-    expect(DSH_RANGE).toMatch(/^>=0\.2\.1-rc\.\d+ </)
+    expect(DSH_RANGE).toMatch(/^>=0\.3\.0-rc\.\d+ </)
   })
 
   it('bridge 包仍然以 peer 形式声明，并按同一代版本取值', () => {

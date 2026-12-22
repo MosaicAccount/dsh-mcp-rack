@@ -50,7 +50,7 @@ export {
 export { McpServersStore, mountSignature } from './store.ts'
 export { McpSection } from './McpSection.tsx'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** MCP 设置页面的文案。 */
     'settings.mcp': McpKey

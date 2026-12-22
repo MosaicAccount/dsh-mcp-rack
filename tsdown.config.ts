@@ -18,18 +18,20 @@
  */
 
 import { readFile } from 'node:fs/promises'
-import { dirname, resolve as resolvePath } from 'node:path'
+import { dirname, relative, resolve as resolvePath, sep } from 'node:path'
 import { transform } from 'lightningcss'
 import { defineConfig } from 'tsdown'
 // tsdown 0.23 把插件类型从 `Plugin` 改名为 `TsdownPlugin`（Rolldown 插件 + tsdown 钩子）。
 import type { TsdownPlugin, UserConfig } from 'tsdown'
 
-/** 包名，会写进模块加载交接协议，也会打在注入的 style 标签上。 */
+/** 包名，会写进模块加载交接协议与样式元数据。 */
 const PACKAGE_NAME = 'dsh-mcp-servers'
 
 /**
  * DSH Web 外壳已经共享进它那张冻结模块表的标识符。动态插件产物必须把这些保留为
- * `require(...)` 调用，这样每个插件看到的是同一个 React、Cordis 与 slots 实例；
+ * `require(...)` 调用，这样每个插件看到的是同一个 React、Cordis 与 slots 实例。
+ * DSH 0.3 起 ui-slots / ui-primitives / ui-dockkit 是动态插件，消费方从 `/client`
+ * 子路径取它们的客户端导出；模块表对裸包名与 `/client` 归一化到同一行。
  * 这里只是外壳自己那份列表的构建期镜像，不是可以自由选择的东西。
  */
 const PLATFORM_MODULES = [
@@ -39,9 +41,9 @@ const PLATFORM_MODULES = [
   'react-dom/client',
   '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-client-store',
-  '@deepseek-ai/dsh-client-ui-slots',
-  '@deepseek-ai/dsh-client-ui-primitives',
-  '@deepseek-ai/dsh-client-ui-dockkit',
+  '@deepseek-ai/dsh-client-ui-slots/client',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
+  '@deepseek-ai/dsh-client-ui-dockkit/client',
 ]
 
 /**
@@ -58,30 +60,24 @@ const INLINE_SAFE = /^@deepseek-ai\/(cosmokit|schemastery)(\/|$)/
 const CSS_VIRTUAL_PREFIX = '\0dsh-css:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'
 
-/** 生成一个插件自有的样式注入模块，外加 CSS Modules 的类名映射。 */
-function styleInjectionModule(id: string, fileId: string, css: string, classMap: Record<string, string>): string {
-  const tagId = `${id}/${fileId}`
-  return [
-    `const css = ${JSON.stringify(css)};`,
-    `const tagId = ${JSON.stringify(tagId)};`,
-    'if (typeof document !== \'undefined\' && document.querySelector(\'style[data-plugin-css=\' + JSON.stringify(tagId) + \']\') === null) {',
-    '  const tag = document.createElement(\'style\');',
-    `  tag.dataset.plugin = ${JSON.stringify(id)};`,
-    '  tag.dataset.pluginCss = tagId;',
-    '  tag.textContent = css;',
-    '  document.head.appendChild(tag);',
-    '}',
-    `export default ${JSON.stringify(classMap)};`,
-  ].join('\n')
-}
+/**
+ * 本次客户端构建收集到的样式表。DSH 0.3 的模块加载器会在挂载插件时读取注册里的
+ * `meta.stylesheets` 并安装样式，卸载或热替换时再把它撤掉；旧的“模块求值时自己
+ * 往 document.head 塞 style 标签”在动态组合里会泄漏。
+ */
+const compiledStyles = new Map<string, string>()
 
 /**
- * 把 `*.module.css` 编译成带哈希的类名映射，外加一个一次性的 style 标签。虚拟 id
- * 让样式表绕开 tsdown 自己的 CSS 管线，否则就需要再引入一个构建插件。
+ * 把 `*.module.css` 编译成带哈希的类名映射，并收集编译后的 CSS 文本供产物注册
+ * `meta.stylesheets`。虚拟 id 让样式表绕开 tsdown 自己的 CSS 管线，否则就需要再
+ * 引入一个构建插件。
  */
 function cssModulesPlugin(): TsdownPlugin {
   return {
     name: 'dsh-css-modules-inline',
+    buildStart() {
+      compiledStyles.clear()
+    },
     resolveId(source: string, importer: string | undefined) {
       if (!source.endsWith('.module.css')) return null
       const absolute = importer === undefined ? source : resolvePath(dirname(importer), source)
@@ -89,19 +85,32 @@ function cssModulesPlugin(): TsdownPlugin {
     },
     async load(virtualId: string) {
       if (!virtualId.startsWith(CSS_VIRTUAL_PREFIX)) return null
-      const fileId = virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
-      this.addWatchFile(fileId)
+      const absoluteId = virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+      this.addWatchFile(absoluteId)
       const { code, exports: cssExports } = transform({
-        filename: fileId,
-        code: await readFile(fileId),
+        filename: absoluteId,
+        code: await readFile(absoluteId),
         cssModules: { pattern: '[hash]_[local]' },
         minify: true,
       })
       const classMap: Record<string, string> = {}
       for (const [local, exported] of Object.entries(cssExports ?? {})) classMap[local] = exported.name
-      return styleInjectionModule(PACKAGE_NAME, fileId, code.toString(), classMap)
+      const fileId = relative(process.cwd(), absoluteId).split(sep).join('/')
+      compiledStyles.set(fileId, code.toString())
+      return `export default ${JSON.stringify(classMap)};`
     },
   }
+}
+
+/**
+ * 生成模块加载交接协议的末尾，把本次构建的 CSS 以描述符形式放进注册的 `meta`。
+ * 元数据工厂保持惰性：样式文本只在加载器真正要安装这个模块时才求值。
+ */
+function moduleRegistrationFooter(): string {
+  const stylesheets = [...compiledStyles]
+    .map(([fileId, css]) => `${JSON.stringify(fileId)}: { text: () => ${JSON.stringify(css)} }`)
+    .join(', ')
+  return `return module.exports; }, meta: () => ({ stylesheets: { ${stylesheets} } }) });`
 }
 
 /**
@@ -177,7 +186,7 @@ const client: UserConfig = {
     entryFileNames: 'client.js',
     sourcemapExcludeSources: false,
     banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PACKAGE_NAME)}, factory: (require) => {`,
-    footer: 'return module.exports; } });',
+    footer: moduleRegistrationFooter,
     intro: 'var module = { exports: {} }; var exports = module.exports;',
   },
 }

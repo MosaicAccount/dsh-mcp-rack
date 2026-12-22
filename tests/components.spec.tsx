@@ -11,7 +11,7 @@ import { en } from '../src/client/locales.ts'
 
 // 运行期这些基础控件由外壳通过模块表共享；Node 测试渲染替身，而不是渲染已发布包的
 // Node 半边——后者会去够一堆使用者本来不会安装的 markdown 相关依赖。
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => await import('./support/primitives-stub.tsx'))
+vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', async () => await import('./support/primitives-stub.tsx'))
 
 afterEach(cleanup)
 
