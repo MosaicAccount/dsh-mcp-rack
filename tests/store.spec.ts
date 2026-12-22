@@ -479,6 +479,21 @@ describe('McpServersStore 手动操作', () => {
     })
   })
 
+  it('已删除的行撤下后，残留的删除状态不带到同名的新服务上', async () => {
+    stubFetch({ ok: true, action: 'delete', removal: { ok: true, restart: false } })
+    const form = withToken()
+    const store = new McpServersStore(form)
+    store.load()
+    await store.removeRemote('alpha')
+    expect(store.store.getSnapshot().actions.alpha).toEqual({ phase: 'deleted', restart: false })
+
+    await form.mutate([{ op: 'unset', path: ['mcpServers', 'alpha'] }])
+    expect(store.store.getSnapshot().actions.alpha).toBeUndefined()
+
+    await form.mutate([{ op: 'set', path: ['mcpServers', 'alpha'], value: ALPHA as never }])
+    expect(store.store.getSnapshot().actions.alpha).toBeUndefined()
+  })
+
   it('协议层错误以响应里的原因呈现', async () => {
     stubFetch({ ok: false, error: 'action token mismatch' }, 403)
     const store = new McpServersStore(withToken())

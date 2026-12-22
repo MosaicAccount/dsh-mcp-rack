@@ -354,6 +354,11 @@ export class McpServersStore {
     this.store.update((state) => {
       state.status = 'ready'
       state.rows = [...rows.values()].sort((left, right) => left.name.localeCompare(right.name))
+      // 已删除的行撤下后，它的“已删除”状态也要丢掉；否则同名服务再次添加时，
+      // 新行会继承上一次操作的残留提示。
+      state.actions = Object.fromEntries(
+        Object.entries(state.actions).filter(([name]) => rows.has(name)),
+      )
       state.writable = snapshot.writable
       state.error = null
       state.actionsAvailable = this.actionsAvailable()
